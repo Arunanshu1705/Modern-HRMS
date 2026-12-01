@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     FRONTEND_URL: str = "http://localhost:8501"
     PAYSLIP_DIR: Path = BACKEND_DIR / "payslips"
+    CHROMA_DIR: Path = BACKEND_DIR / "chroma_data"  # search index, safe to delete
 
     # HR policy: a check-in at or after this time counts as late
     LATE_AFTER: time = time(9, 0)

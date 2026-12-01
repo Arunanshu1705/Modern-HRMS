@@ -1,0 +1,2 @@
+# Search by description on the HR Projects page. Optional: without it only that search is off.
+chromadb>=1.0,<2

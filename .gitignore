@@ -36,3 +36,4 @@ Thumbs.db
 # Local databases and generated payslips
 *.db
 backend/payslips/
+backend/chroma_data/

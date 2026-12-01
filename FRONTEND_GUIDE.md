@@ -42,4 +42,10 @@ A project can list required skills and useful tools. The backend scores every em
 fully when the level and years are met, half when the skill is present below them, and mandatory requirements
 weigh double. The HR Projects page sorts candidates by that score.
 
+## Search by description
+
+`views/admin/skill_match.py` calls `store.search_by_description()`, which uses ChromaDB on the backend
+(`app/services/cv_search.py`). Each CV entry is embedded separately; a person's similarity is that of their closest
+entry, and the cards show up to three entries as the reason. The skill, experience and tool filters still apply.
+
 Demo accounts are listed in [README.md](README.md#demo-accounts).

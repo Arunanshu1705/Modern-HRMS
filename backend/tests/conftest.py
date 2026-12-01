@@ -13,6 +13,7 @@ os.environ.update(
     SECRET_KEY="test-secret-key-that-is-long-enough-0123456789",
     DEBUG="False",
     OPENAI_API_KEY="",
+    CHROMA_DIR=str(Path(_tmp, "chroma")),
     PAYSLIP_DIR=str(Path(_tmp, "payslips")),
 )
 

@@ -8,4 +8,5 @@ venv/
 .venv/
 .pytest_cache/
 payslips/
+chroma_data/
 tests/

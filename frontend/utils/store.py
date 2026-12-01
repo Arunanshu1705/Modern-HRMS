@@ -325,6 +325,12 @@ def toggle_member(pid: int, eid: int) -> None:
     send("DELETE" if eid in project["team_ids"] else "PUT", f"/skills/projects/{pid}/members/{eid}")
 
 
+def search_by_description(query: str) -> list:
+    """Employees whose CV is closest in meaning to the description (ChromaDB), best first.
+    The first search after a server start loads the model, hence the long timeout."""
+    return send("POST", "/skills/employees/search", {"query": query, "limit": 20}, timeout=(3.05, 120))
+
+
 def match_scores(pid: int) -> dict:
     """{employee id: match %}; empty when the project has no requirements."""
     if not fetch(f"/skills/projects/{pid}/requirements"):

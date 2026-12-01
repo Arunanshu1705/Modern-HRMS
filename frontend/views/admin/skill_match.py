@@ -1,12 +1,12 @@
 """
 HR / Admin > Projects ("Project Staffing"). Create projects with required skills, pick one, filter
-employees by skill / experience / tool and add the best matches to the project team.
+employees by skill / experience / tool, or search their CVs by description, and add the best matches to the project team.
 """
 from datetime import date, timedelta
 
 import streamlit as st
 
-from services.api_client import attempt
+from services.api_client import ApiError, attempt
 from utils import store
 from utils.admin_layout import abtn, act, acts, admin_head, initials, open_dialog, run_dialogs
 from utils.ui import card_title, compact, esc
@@ -57,6 +57,41 @@ def edit_dialog(pid):
         st.rerun()
     if st.button("Archive project", key=f"prj_del_{pid}", use_container_width=True) and attempt(store.delete_project, pid):
         st.rerun()
+
+
+def _clear_search() -> None:
+    st.session_state["pj_desc"] = ""
+    st.session_state.pop("pj_results", None)
+
+
+def _search_box() -> None:
+    """Search by description. Results stay until cleared, so adding people keeps the list."""
+    s = st.session_state
+    with st.container(key="uc_ap_search"):
+        st.markdown(card_title("Search by description", "Describe who you need in your own words. CVs are compared by meaning, not exact keywords"), unsafe_allow_html=True)
+        with st.form("prj_search", border=False):
+            c1, c2 = st.columns([6, 1], vertical_alignment="bottom")
+            text = c1.text_input("Description", key="pj_desc", max_chars=500, label_visibility="collapsed",
+                                 placeholder="e.g. someone who can design mobile app screens")
+            ok = c2.form_submit_button("Search", type="primary", use_container_width=True)
+        if ok:
+            if len(text.strip()) < 3:
+                st.error("Describe who you are looking for.")
+            else:
+                try:
+                    with st.spinner("Searching CVs..."):
+                        s["pj_results"] = (text.strip(), store.search_by_description(text.strip()))
+                except ApiError as exc:
+                    s.pop("pj_results", None)
+                    if exc.status == 401:
+                        raise
+                    st.error(str(exc))
+        if "pj_results" in s:
+            query, hits = s["pj_results"]
+            c1, c2 = st.columns([6, 1], vertical_alignment="center")
+            c1.markdown(f'<div class="u"><p class="a-ps" style="margin-top:0 !important">{len(hits)} result{"s" if len(hits) != 1 else ""} for “{esc(query)}”. '
+                        'The filters below still apply.</p></div>', unsafe_allow_html=True)
+            c2.button("Clear", key="ubg_prj_clear", on_click=_clear_search, use_container_width=True)
 
 
 def _show_form(flag: bool) -> None:
@@ -131,6 +166,9 @@ def render_admin_projects():
 
     st.markdown(_project_cards(s["pj_staff"]), unsafe_allow_html=True)
 
+    _search_box()
+    hits = {h["employee_id"]: h for h in s["pj_results"][1]} if "pj_results" in s else None
+
     emps = [e for e in store.employees() if e["status"] == "Active"]
     all_skills = sorted({k for e in emps for k in e["skills"]})
     all_tools = sorted({k for e in emps for k in e["tools"]})
@@ -142,29 +180,38 @@ def render_admin_projects():
         exp_lbl = c3.selectbox("Minimum experience", list(EXP_OPTS), key="pj_exp")
         tool = c4.selectbox("Tool / technology", ["All"] + all_tools, key="pj_tool")
         cands = [e for e in emps if (skill == "All" or skill in e["skills"]) and e["exp"] >= EXP_OPTS[exp_lbl] and (tool == "All" or tool in e["tools"])]
+        if hits is not None:
+            cands = [e for e in cands if e["id"] in hits]
         with head:
             st.markdown(card_title("Find employees for a project", "Select a project, filter employees, then add them to its team"), unsafe_allow_html=True)
             st.markdown(f'<div class="u"><span class="a-count">{len(cands)} match{"es" if len(cands) != 1 else ""}</span></div>', unsafe_allow_html=True)
 
     project = next((p for p in projs if p["name"] == proj_name), None)
     scores = store.match_scores(project["id"]) if project else {}
-    if scores:
+    if hits is not None:
+        cands.sort(key=lambda e: hits[e["id"]]["similarity"], reverse=True)
+    elif scores:
         cands.sort(key=lambda e: scores.get(e["id"], 0), reverse=True)
     if not names:
         st.markdown('<div class="u"><div class="u-card"><div class="u-empty">Create a project to start building a team.</div></div></div>', unsafe_allow_html=True)
     elif not cands:
-        st.markdown('<div class="u"><div class="u-card"><div class="u-empty">No available employees match these filters.</div></div></div>', unsafe_allow_html=True)
+        st.markdown('<div class="u"><div class="u-card"><div class="u-empty">No available employees match. Try a different description or fewer filters.</div></div></div>', unsafe_allow_html=True)
     else:
         cards = ""
         for e in cands:
             on = project and e["id"] in project["team_ids"]
-            match = f' · <b style="color:#0e9f6e">{scores[e["id"]]:.0f}% match</b>' if e["id"] in scores else ""
+            match = f' · <b style="color:#0e9f6e">{scores[e["id"]]:.0f}% match</b>' if hits is None and e["id"] in scores else ""
+            why = ""
+            if hits is not None:
+                h = hits[e["id"]]
+                why = (f'<div class="lb">SIMILARITY · {h["similarity"]:.0f}%</div><div class="a-chips">'
+                       + "".join(f'<i style="background:#e8faf2;color:#0c8a62">{esc(x)}</i>' for x in h["matched_on"]) + "</div>")
             sk = "".join(f"<i>{esc(x)}</i>" for x in e["skills"]) or "<i>—</i>"
             tl = "".join(f'<i class="t">{esc(x)}</i>' for x in e["tools"]) or '<i class="t">—</i>'
             lab = f'Added to {esc(proj_name)}' if on else f'Add to {esc(proj_name)}'
             cards += (f'<div class="a-cand"><div class="hd"><div class="av">{esc(initials(e["name"]))}</div><div><b class="n">{esc(e["name"])}</b>'
                       f'<span class="m">{esc(e["role"])} · {e["exp"]:.1f} years{match}</span></div></div>'
-                      f'<div class="lb">SKILLS</div><div class="a-chips">{sk}</div><div class="lb">TOOLS &amp; TECHNOLOGIES</div><div class="a-chips">{tl}</div>'
+                      f'{why}<div class="lb">SKILLS</div><div class="a-chips">{sk}</div><div class="lb">TOOLS &amp; TECHNOLOGIES</div><div class="a-chips">{tl}</div>'
                       f'<span class="a-add{" on" if on else ""} aact aact-pj_tog_{e["id"]}">{lab}</span></div>')
         st.markdown(f'<div class="u"><div class="a-cgrid">{cards}</div></div>', unsafe_allow_html=True)
 

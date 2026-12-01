@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import datetime as dt
 from typing import Literal, Optional
 from datetime import datetime
@@ -70,6 +70,30 @@ class ProfileUpdate(BaseModel):
     """HR edit of an employee's skill and tool names."""
     skills: Optional[list[str]] = None
     tools: Optional[list[str]] = None
+
+
+class CvSearchRequest(BaseModel):
+    """Describe the person you need in your own words."""
+    query: str = Field(..., min_length=3, max_length=500)
+    limit: int = Field(default=10, ge=1, le=50)
+
+    @field_validator("query")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = " ".join(value.split())
+        if len(value) < 3:
+            raise ValueError("Describe what you are looking for")
+        return value
+
+
+class CvSearchResult(BaseModel):
+    employee_id: int
+    employee_name: str
+    employee_code: str
+    designation: Optional[str] = None
+    department_name: Optional[str] = None
+    similarity: float  # cosine similarity of the best CV entry, 0-100
+    matched_on: list[str]
 
 
 class StaffingProfile(BaseModel):

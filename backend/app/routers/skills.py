@@ -13,13 +13,14 @@ from app.models import (
     ProjectRequirement, Skill, Tool, WorkExperience,
 )
 from app.schemas.skills import (
-    CertificationCreate, CertificationResponse, EmployeeMatch, EmployeeProjectCreate,
+    CertificationCreate, CertificationResponse, CvSearchRequest, CvSearchResult, EmployeeMatch, EmployeeProjectCreate,
     EmployeeProjectResponse, EmployeeSkillCreate, EmployeeSkillResponse, EmployeeSkillUpdate,
     EmployeeToolCreate, EmployeeToolResponse, EmployeeToolUpdate, NamedSkillCreate, ProfileUpdate,
     ProjectCreate, ProjectMember, ProjectRequirementCreate, ProjectRequirementResponse, ProjectResponse,
     ProjectUpdate, SkillCreate, SkillResponse, StaffingProfile, ToolCreate, ToolResponse,
     WorkExperienceCreate, WorkExperienceResponse,
 )
+from app.services import cv_search
 from app.services import skills as svc
 from app.services.attendance import active_employees
 
@@ -583,6 +584,35 @@ def delete_project_requirement(
     db.delete(get_or_404(db, ProjectRequirement, requirement_id, "Project requirement"))
     db.commit()
     return {"message": "Project requirement deleted successfully"}
+
+
+@router.post("/employees/search", response_model=List[CvSearchResult])
+def search_employees_by_description(
+    data: CvSearchRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Find employees by meaning, e.g. "someone who can build mobile apps" (admin only)."""
+    employees = {e.id: e for e in active_employees(db)}
+    try:
+        hits = cv_search.search(db, list(employees.values()), data.query, data.limit)
+    except cv_search.SearchUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    return [
+        CvSearchResult(
+            **hit,
+            employee_name=f"{employees[hit['employee_id']].first_name} {employees[hit['employee_id']].last_name}",
+            employee_code=employees[hit["employee_id"]].employee_code,
+            designation=employees[hit["employee_id"]].designation,
+            department_name=(
+                employees[hit["employee_id"]].department.name
+                if employees[hit["employee_id"]].department else None
+            ),
+        )
+        for hit in hits
+    ]
 
 
 @router.post("/employees/match", response_model=List[EmployeeMatch])

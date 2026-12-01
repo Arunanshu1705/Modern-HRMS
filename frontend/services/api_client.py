@@ -36,12 +36,12 @@ def _message(response: requests.Response) -> str:
     return detail or f"The server could not complete this request ({response.status_code})."
 
 
-def _request(method: str, path: str, **kwargs) -> requests.Response:
+def _request(method: str, path: str, timeout=TIMEOUT, **kwargs) -> requests.Response:
     token = st.session_state.get("token")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         response = requests.request(
-            method, f"{API_BASE_URL}/api{path}", headers=headers, timeout=TIMEOUT, **kwargs
+            method, f"{API_BASE_URL}/api{path}", headers=headers, timeout=timeout, **kwargs
         )
     except requests.RequestException as exc:
         raise ApiError("The PeopleHub server cannot be reached. Please try again in a moment.") from exc
@@ -75,10 +75,10 @@ def fetch_bytes(path: str) -> bytes:
     return _request("GET", path).content
 
 
-def send(method: str, path: str, json: dict | None = None, **params):
+def send(method: str, path: str, json: dict | None = None, timeout=TIMEOUT, **params):
     """POST / PUT / DELETE."""
     try:
-        return _request(method, path, json=json, params=params or None).json()
+        return _request(method, path, json=json, params=params or None, timeout=timeout).json()
     finally:
         clear_cache()
 

@@ -36,6 +36,7 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     volumes:
       - payslips:/app/payslips
+      - chroma_data:/app/chroma_data
 
   frontend:
     build: ./frontend
@@ -52,3 +53,4 @@ services:
 volumes:
   postgres_data:
   payslips:
+  chroma_data:
