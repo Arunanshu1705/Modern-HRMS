@@ -1,7 +1,8 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional
-from datetime import datetime, date
-from app.models.company import AnnouncementPriority
+import datetime as dt
+from datetime import datetime
+from app.models.company import AnnouncementCategory, AnnouncementPriority
 
 
 class AnnouncementBase(BaseModel):
@@ -9,6 +10,7 @@ class AnnouncementBase(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     content: str = Field(..., min_length=1)
     priority: AnnouncementPriority = AnnouncementPriority.MEDIUM
+    category: AnnouncementCategory = AnnouncementCategory.COMPANY
     expiry_date: Optional[datetime] = None
 
 
@@ -22,6 +24,7 @@ class AnnouncementUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     content: Optional[str] = Field(None, min_length=1)
     priority: Optional[AnnouncementPriority] = None
+    category: Optional[AnnouncementCategory] = None
     expiry_date: Optional[datetime] = None
     is_active: Optional[bool] = None
 
@@ -36,14 +39,13 @@ class AnnouncementResponse(AnnouncementBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class HolidayBase(BaseModel):
     """Base holiday schema."""
     name: str = Field(..., min_length=1, max_length=200)
-    date: date
+    date: dt.date
     holiday_type: str = Field(..., min_length=1, max_length=50)
     description: Optional[str] = None
     is_recurring: bool = False
@@ -57,7 +59,7 @@ class HolidayCreate(HolidayBase):
 class HolidayUpdate(BaseModel):
     """Schema for updating holiday."""
     name: Optional[str] = Field(None, min_length=1, max_length=200)
-    date: Optional[date] = None
+    date: Optional[dt.date] = None
     holiday_type: Optional[str] = Field(None, min_length=1, max_length=50)
     description: Optional[str] = None
     is_recurring: Optional[bool] = None
@@ -70,5 +72,4 @@ class HolidayResponse(HolidayBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

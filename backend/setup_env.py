@@ -1,49 +1,40 @@
 """
-Setup script to create .env file for PeopleHub HRMS.
-Run this script to configure your environment variables.
+Create backend/.env for PeopleHub HRMS from .env.example, with a random SECRET_KEY.
+
+    python setup_env.py            # PostgreSQL (edit DATABASE_URL afterwards)
+    python setup_env.py --sqlite   # no database server needed
 """
-import os
+import argparse
+import secrets
+import sys
+from pathlib import Path
 
-def create_env_file():
-    """Create .env file with default configuration."""
-    env_content = """# Database Configuration
-DATABASE_URL=postgresql://postgres:password@localhost:5432/peoplehub
-DATABASE_HOST=localhost
-DATABASE_PORT=5432
-DATABASE_NAME=peoplehub
-DATABASE_USER=postgres
-DATABASE_PASSWORD=password
+HERE = Path(__file__).resolve().parent
 
-# JWT Configuration
-SECRET_KEY=your-secret-key-change-this-in-production
-ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=30
 
-# OpenAI API Configuration
-OPENAI_API_KEY=your-openai-api-key-here
-
-# Application Configuration
-APP_NAME=PeopleHub HRMS
-APP_VERSION=1.0.0
-DEBUG=True
-
-# CORS Configuration
-FRONTEND_URL=http://localhost:8501
-"""
-    
-    env_path = os.path.join(os.path.dirname(__file__), '.env')
-    
-    with open(env_path, 'w') as f:
-        f.write(env_content)
-    
+def create_env_file(sqlite: bool = False) -> bool:
+    """Write .env unless it exists. Returns True when a file was created."""
+    env_path = HERE / ".env"
+    if env_path.exists():
+        print(f"{env_path} already exists - left unchanged.")
+        return False
+    lines = []
+    for line in (HERE / ".env.example").read_text(encoding="utf-8").splitlines():
+        if line.startswith("SECRET_KEY="):
+            line = f"SECRET_KEY={secrets.token_urlsafe(48)}"
+        elif line.startswith("DATABASE_URL=") and sqlite:
+            line = f"DATABASE_URL=sqlite:///{(HERE / 'peoplehub.db').as_posix()}"
+        lines.append(line)
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f".env file created at: {env_path}")
-    print("Please update the following values:")
-    print("   - DATABASE_PASSWORD: Your PostgreSQL password")
-    print("   - SECRET_KEY: A secure secret key for JWT")
-    print("   - OPENAI_API_KEY: Your OpenAI API key (optional)")
-    print("\nAfter updating, you can run the seed script:")
-    print("   python seed_data.py")
+    if not sqlite:
+        print("Update DATABASE_URL with your PostgreSQL password.")
+    print("OPENAI_API_KEY is optional. Next: python seed_data.py")
+    return True
 
 
 if __name__ == "__main__":
-    create_env_file()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sqlite", action="store_true", help="use a local SQLite file")
+    create_env_file(parser.parse_args().sqlite)
+    sys.exit(0)

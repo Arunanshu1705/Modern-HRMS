@@ -14,18 +14,20 @@ router = APIRouter()
 
 # Department endpoints
 @router.post("/departments", response_model=DepartmentResponse)
-async def create_department(
+def create_department(
     department: DepartmentCreate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)
 ):
     """Create a new department (admin only)."""
     # Check if department code already exists
-    existing = db.query(Department).filter(Department.code == department.code).first()
+    existing = db.query(Department).filter(
+        (Department.code == department.code) | (Department.name == department.name)
+    ).first()
     if existing:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Department code already exists"
+            detail="Department name or code already exists"
         )
     
     new_department = Department(**department.model_dump())
@@ -37,19 +39,19 @@ async def create_department(
 
 
 @router.get("/departments", response_model=List[DepartmentResponse])
-async def get_departments(
+def get_departments(
     skip: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)
 ):
     """Get all departments (admin only)."""
-    departments = db.query(Department).filter(Department.is_active == True).offset(skip).limit(limit).all()
+    departments = db.query(Department).filter(Department.is_active.is_(True)).offset(skip).limit(limit).all()
     return departments
 
 
 @router.get("/departments/{department_id}", response_model=DepartmentResponse)
-async def get_department(
+def get_department(
     department_id: int,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)
@@ -65,7 +67,7 @@ async def get_department(
 
 
 @router.put("/departments/{department_id}", response_model=DepartmentResponse)
-async def update_department(
+def update_department(
     department_id: int,
     department_update: DepartmentUpdate,
     db: Session = Depends(get_db),
@@ -80,6 +82,8 @@ async def update_department(
         )
     
     for field, value in department_update.model_dump(exclude_unset=True).items():
+        if value is None and field != "description":
+            continue
         setattr(department, field, value)
     
     db.commit()
@@ -89,7 +93,7 @@ async def update_department(
 
 
 @router.delete("/departments/{department_id}")
-async def delete_department(
+def delete_department(
     department_id: int,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)
@@ -110,7 +114,7 @@ async def delete_department(
 
 # Role endpoints
 @router.post("/roles", response_model=RoleResponse)
-async def create_role(
+def create_role(
     role: RoleCreate,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)
@@ -133,19 +137,19 @@ async def create_role(
 
 
 @router.get("/roles", response_model=List[RoleResponse])
-async def get_roles(
+def get_roles(
     skip: int = 0,
     limit: int = 100,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)
 ):
     """Get all roles (admin only)."""
-    roles = db.query(Role).filter(Role.is_active == True).offset(skip).limit(limit).all()
+    roles = db.query(Role).filter(Role.is_active.is_(True)).offset(skip).limit(limit).all()
     return roles
 
 
 @router.get("/roles/{role_id}", response_model=RoleResponse)
-async def get_role(
+def get_role(
     role_id: int,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)
@@ -161,7 +165,7 @@ async def get_role(
 
 
 @router.put("/roles/{role_id}", response_model=RoleResponse)
-async def update_role(
+def update_role(
     role_id: int,
     role_update: RoleUpdate,
     db: Session = Depends(get_db),
@@ -176,6 +180,8 @@ async def update_role(
         )
     
     for field, value in role_update.model_dump(exclude_unset=True).items():
+        if value is None and field != "description":
+            continue
         setattr(role, field, value)
     
     db.commit()
@@ -185,7 +191,7 @@ async def update_role(
 
 
 @router.delete("/roles/{role_id}")
-async def delete_role(
+def delete_role(
     role_id: int,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_admin)

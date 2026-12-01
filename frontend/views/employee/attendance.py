@@ -1,24 +1,23 @@
 """
 Employee > Attendance page.
-Stat tiles, trend chart, monthly calendar, searchable attendance history, CSV export.
+Check in / out, stat tiles, trend chart, monthly calendar, searchable history, CSV export.
 """
 import calendar
-from datetime import date, datetime
+from datetime import date
 
 import streamlit as st
 
+from services.api_client import guarded
+from utils import me
+from utils.admin_layout import csv_text
+from utils.store import clock12, fmt_hours
 from utils.ui import (
-    HOLIDAYS, card_title, compact, ensure_state, esc, icon, inject_css, month_statuses,
-    month_switcher, page_head, pill, stat_cards, table, trend_card,
+    card_title, compact, ensure_state, esc, inject_css, month_switcher, page_head, pill,
+    stat_cards, table, trend_card,
 )
 
-HISTORY = [  # demo rows - replace with a real service call
-    ("Mon, Apr 21", "09:08 AM", "06:12 PM", "9h 04m", "Present"),
-    ("Fri, Apr 18", "09:24 AM", "06:05 PM", "8h 41m", "Present"),
-    ("Thu, Apr 17", "09:42 AM", "06:20 PM", "8h 38m", "Late"),
-    ("Wed, Apr 16", "—", "—", "0h 00m", "Absent"),
-    ("Tue, Apr 15", "09:11 AM", "06:02 PM", "8h 51m", "Present"),
-]
+LABELS = {"present": "Present", "late": "Late", "half_day": "Half Day", "absent": "Absent", "on_leave": "On Leave", "holiday": "Holiday"}
+DOTS = {"present": "present", "late": "late", "half_day": "late", "absent": "absent", "holiday": "holiday", "on_leave": "holiday"}
 
 EXTRA_CSS = """
 <style>
@@ -39,80 +38,75 @@ EXTRA_CSS = """
 """
 
 
-def _today_row():
-    ci, co = st.session_state.get("checked_in"), st.session_state.get("checked_out")
-    if not ci:
-        return None
-    end = co or datetime.now()
-    mins = int((end - ci).total_seconds() // 60)
-    return (f"{ci:%a, %b} {ci.day}", f"{ci:%I:%M %p}", f"{co:%I:%M %p}" if co else "—", f"{mins // 60}h {mins % 60:02d}m", "Present")
-
-
 def _calendar_card(today: date):
     with st.container(key="uc_att_cal"):
         with st.container(horizontal=True, key="uchead_attcal", vertical_alignment="top"):
             st.markdown(card_title("Attendance calendar", "Monthly attendance and work status"), unsafe_allow_html=True)
             year, month = month_switcher("attcal", today)
-        statuses = month_statuses(year, month, today)
+        days = me.month_days(year, month)
         cells = "".join(f'<div class="u-dow">{d}</div>' for d in ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"))
         for dt in calendar.Calendar(firstweekday=6).itermonthdates(year, month):
             if dt.month != month:
                 cells += f'<div class="u-cell dim"><span class="n">{dt.day}</span></div>'
                 continue
-            s = statuses.get(dt.day)
-            label = ""
-            if s == "late":
-                label = f"Late · 09:{15 + (dt.day * 3) % 40:02d}"
-            elif s == "holiday":
-                label = "Holiday"
-            elif s:
-                label = s.capitalize()
-            dot = f'<i class="dot-{s}"></i>' if s else ""
+            d = days[dt]
+            s = d["status"]
+            label = LABELS.get(s, "")
+            if s == "late" and d["in"]:
+                label = f'Late · {d["in"]}'
+            dot = f'<i class="dot-{DOTS[s]}"></i>' if s else ""
             cls = "u-cell today" if dt == today else "u-cell"
             tx = f'<span class="t">{label}</span>' if label else ""
             cells += f'<div class="{cls}"><span class="n">{dt.day}</span>{dot}{tx}</div>'
         st.markdown(compact(f"""
         <div class="u"><div class="u-cal">{cells}</div>
         <div class="u-legend"><span><i class="dot-present"></i>Present</span><span><i class="dot-late"></i>Late</span>
-        <span><i class="dot-absent"></i>Absent</span><span><i class="dot-holiday"></i>Holiday</span></div></div>
+        <span><i class="dot-absent"></i>Absent</span><span><i class="dot-holiday"></i>Holiday / leave</span></div></div>
         """), unsafe_allow_html=True)
+
+
+def _hours(d: dict, today: date) -> str:
+    if d["in"] and not d["out"]:
+        return "In progress" if d["date"] == today else "Missing check-out"
+    return fmt_hours(d["hours"])
 
 
 def render_attendance():
     ensure_state()
     inject_css(EXTRA_CSS)
-    today = datetime.now().date()
+    today = date.today()
+    history = me.history()
+    rows_all = [(f'{d["date"]:%a, %b} {d["date"].day}, {d["date"].year}', clock12(d["in"]), clock12(d["out"]), _hours(d, today), LABELS[d["status"]])
+                for d in history]
+    headers = ["Date", "Check In", "Check Out", "Working Hours", "Status"]
 
-    rows_all = list(HISTORY)
-    tr = _today_row()
-    if tr:
-        rows_all.insert(0, tr)
-    csv = "Date,Check In,Check Out,Working Hours,Status\n" + "\n".join(",".join(r) for r in rows_all)
-
+    checked_in, checked_out = me.today_punch()
     with page_head("Attendance", "Track your attendance and working hours."):
-        st.download_button("↓  Export Report", data=csv, file_name="attendance-report.csv", mime="text/csv",
+        if not checked_in:
+            st.button("Check in", key="ubp_att_in", on_click=guarded(me.check_in))
+        elif not checked_out:
+            st.button("Check out", key="ubp_att_out", on_click=guarded(me.check_out))
+        st.download_button("↓  Export Report", data=csv_text(headers, rows_all), file_name="attendance-report.csv", mime="text/csv",
                            key="ubg_att_export")
 
+    month = {k: v for k, v in me.month_days(today.year, today.month).items() if k <= today}
+    c = me.counts(month)
+    rate = me.rate(c)
+    hours = sum(d["hours"] for d in month.values())
     st.markdown(stat_cards([
-        ("Present Days", "18", "+2 from March", "check", "green"),
-        ("Absent Day", "1", "This month", "x", "red"),
-        ("Late Days", "2", "Avg. 18 min late", "clock", "amber"),
-        ("Working Hours", "148h", "92% of target", "file", "blue"),
+        ("Present Days", sum(c[s] for s in me.ATTENDED), "This month, late days included", "check", "green"),
+        ("Absent Days", c["absent"], "This month", "x", "red"),
+        ("Late Days", c["late"], "This month", "clock", "amber"),
+        ("Working Hours", f"{hours:.0f}h", f"{rate:.0f}% attendance this month" if rate is not None else "No working days yet", "file", "blue"),
     ]), unsafe_allow_html=True)
 
-    st.markdown(trend_card(), unsafe_allow_html=True)
+    st.markdown(trend_card(me.trend()), unsafe_allow_html=True)
     _calendar_card(today)
 
     with st.container(key="uc_att_hist"):
         with st.container(horizontal=True, key="uchead_atthist", vertical_alignment="top"):
-            st.markdown(card_title("Attendance history", "Your latest check-in records"), unsafe_allow_html=True)
+            st.markdown(card_title("Attendance history", "Your records of the last 45 days"), unsafe_allow_html=True)
             q = st.text_input("Search dates", placeholder="Search dates", label_visibility="collapsed", key="att_search")
         q = (q or "").strip().lower()
         rows = [r for r in rows_all if not q or q in " ".join(r).lower()]
-        st.markdown(table(
-            ["Date", "Check In", "Check Out", "Working Hours", "Status"],
-            [[esc(r[0]), esc(r[1]), esc(r[2]), esc(r[3]), pill(r[4])] for r in rows],
-        ), unsafe_allow_html=True)
-
-
-render_employee_attendance = render_attendance
+        st.markdown(table(headers, [[esc(r[0]), esc(r[1]), esc(r[2]), esc(r[3]), pill(r[4])] for r in rows]), unsafe_allow_html=True)

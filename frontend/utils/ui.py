@@ -2,12 +2,12 @@
 Shared UI helpers for the PeopleHub employee pages.
 
 Everything the pages have in common lives here: icons, base CSS (cards, stat tiles, tables,
-pills, buttons, month switcher), the demo-state defaults, and small HTML builders.
+pills, buttons, month switcher), session defaults, and small HTML builders.
 """
 import calendar
 import html as html_lib
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date
 
 import streamlit as st
 
@@ -48,49 +48,11 @@ def compact(s: str) -> str:
 
 
 # ======================================================================================
-# Demo state (shared across pages - same keys the dashboard uses)
+# Session defaults
 # ======================================================================================
 def ensure_state() -> None:
-    defaults = {
-        "checked_in": None,
-        "checked_out": None,
-        "leave_requests": [
-            {"Leave Type": "Annual Leave", "Date Range": "Apr 24 – Apr 26", "Duration": "3 days",
-             "Reason": "Family vacation", "Status": "Approved"},
-            {"Leave Type": "Work from Home", "Date Range": "May 2, 2025", "Duration": "1 day",
-             "Reason": "Home appointment", "Status": "Pending"},
-            {"Leave Type": "Sick Leave", "Date Range": "Mar 18, 2025", "Duration": "1 day",
-             "Reason": "Medical rest", "Status": "Approved"},
-        ],
-        "profile": {"name": "John Carter", "title": "Senior Product Designer", "dept": "Product & Design",
-                    "years": "7+ years", "emp_id": "PH-2048"},
-        "summary": ("Product designer focused on turning complex workflows into intuitive experiences. "
-                    "I partner closely with product and engineering teams to build thoughtful, scalable "
-                    "products that people enjoy using."),
-        "skills": ["Product Design", "User Research", "Design Systems", "Figma",
-                   "Prototyping", "Data Analysis", "Agile", "Mentoring"],
-        "experience": [{"title": "Senior Product Designer", "company": "PeopleHub · Full-time",
-                        "period": "Aug 2021 – Present · 3 yrs 8 mos"}],
-        "chat": [],
-        "chat_open": False,
-    }
-    for k, v in defaults.items():
-        st.session_state.setdefault(k, v)
-    _sync_shared()
-
-
-def _sync_shared() -> None:
-    """Pull what HR changed in the shared store: leave decisions and the holiday calendar."""
-    from utils import store  # local import: store is optional for the employee pages
-
-    for r in st.session_state.get("leave_requests", []):
-        rid = r.get("_rid")
-        if rid is not None:
-            status = store.leave_status(rid)
-            if status:
-                r["Status"] = status
-    HOLIDAYS.clear()
-    HOLIDAYS.update(store.holidays_for(date.today().year))
+    for key, value in {"chat": [], "chat_open": False, "chat_session": None, "chat_proposal": None}.items():
+        st.session_state.setdefault(key, value)
 
 
 def go_to(page: str) -> None:
@@ -116,6 +78,8 @@ BASE_CSS = """
 [class*="st-key-uhead_"] { justify-content: space-between !important; width: 100% !important; align-items: flex-start !important; gap: 16px !important; margin-bottom: 12px; }
 .u .u-title { font-size: 2.1rem !important; font-weight: 700 !important; letter-spacing: -.035em; color: #0b1530 !important; line-height: 1.15 !important; }
 .u .u-sub { font-size: .88rem !important; color: #6b7a90 !important; margin-top: 10px !important; line-height: 1.4 !important; }
+
+[class*="st-key-uhead_"] > *:nth-child(2):not(:last-child) { margin-left: auto !important; }
 
 /* ---- cards ---- */
 .u-card, [class*="st-key-uc_"] { background: #fff; border: 1px solid #e8edf5; border-radius: 18px; box-shadow: 0 1px 3px rgba(15,23,42,.04); }
@@ -207,7 +171,7 @@ def inject_css(extra: str = "") -> None:
 # ======================================================================================
 PILL_CLASS = {
     "approved": "p-ok", "paid": "p-ok", "present": "p-ok", "active": "p-ok",
-    "pending": "p-warn", "late": "p-warn",
+    "pending": "p-warn", "late": "p-warn", "half day": "p-warn", "on leave": "p-info", "failed": "p-bad",
     "rejected": "p-bad", "absent": "p-bad", "cancelled": "p-bad",
 }
 
@@ -257,43 +221,7 @@ def month_switcher(key: str, base: date):
     return year, month
 
 
-# ---- shared demo data ---------------------------------------------------------------
-HOLIDAYS = {  # (month, day) -> (name, type)
-    (1, 1): ("New Year's Day", "Public Holiday"),
-    (5, 1): ("Labor Day", "Public Holiday"),
-    (5, 26): ("Memorial Day", "National Holiday"),
-    (7, 4): ("Independence Day", "National Holiday"),
-    (9, 1): ("Labor Day", "Public Holiday"),
-    (12, 25): ("Christmas Day", "Public Holiday"),
-}
-
-
-def month_statuses(year: int, month: int, today: date) -> dict:
-    """day -> 'present' | 'late' | 'absent' | 'holiday'. Demo logic - replace with real data."""
-    out = {}
-    for d in range(1, calendar.monthrange(year, month)[1] + 1):
-        dt = date(year, month, d)
-        if (month, d) in HOLIDAYS:
-            out[d] = "holiday"
-        elif dt.weekday() >= 5 or dt > today:
-            continue
-        elif d % 13 == 0:
-            out[d] = "absent"
-        elif d % 7 == 2:
-            out[d] = "late"
-        else:
-            out[d] = "present"
-    return out
-
-
 # ---- trend chart (smooth area chart as SVG) -------------------------------------------
-TREND = {
-    "labels": ["Nov", "Dec", "Jan", "Feb", "Mar", "Apr"], "values": [77.5, 84.5, 80.5, 92.5, 91.0, 95.5],
-    "target": 95, "avg": "89.6%", "avg_delta": "+2.3%", "best_month": "April", "best_value": "96%",
-    "streak": "12 days", "vs_target": "-5.4%",
-}
-
-
 def _smooth_path(pts):
     d = f"M {pts[0][0]:.1f} {pts[0][1]:.1f}"
     for i in range(len(pts) - 1):
@@ -306,24 +234,29 @@ def _smooth_path(pts):
     return d
 
 
-def trend_svg(width: int = 1000, height: int = 250) -> str:
+def trend_svg(data: dict, width: int = 1000, height: int = 250) -> str:
+    vals, labels = data["values"], data["labels"]
     W, H, x0, x1, top, bot = width, height, 95, width - 40, 22, height - 58
-    vals, labels = TREND["values"], TREND["labels"]
-    y = lambda v: top + (100 - v) / 30 * (bot - top)  # noqa: E731
-    xs = [x0 + i * (x1 - x0) / (len(vals) - 1) for i in range(len(vals))]
+    low = min(70, int(min(vals) // 10 * 10))  # the axis follows the data when it drops below 70 %
+    span = max(100 - low, 10)
+    y = lambda v: top + (100 - v) / span * (bot - top)  # noqa: E731
+    step = (x1 - x0) / (len(vals) - 1) if len(vals) > 1 else 0
+    xs = [x0 + i * step for i in range(len(vals))] if step else [(x0 + x1) / 2]
     pts = list(zip(xs, [y(v) for v in vals]))
     line = _smooth_path(pts)
     area = f"{line} L {pts[-1][0]:.1f} {bot} L {pts[0][0]:.1f} {bot} Z"
+    ticks = [100 - span * k / 3 for k in range(4)]
     grid = "".join(
         f'<line x1="{x0}" x2="{x1}" y1="{y(v):.1f}" y2="{y(v):.1f}" stroke="#eef1f7"/>'
-        f'<text x="{x0 - 38}" y="{y(v) + 4:.1f}" font-size="12" fill="#98a2b3">{v}</text>' for v in (100, 90, 80, 70))
-    ty = y(TREND["target"])
+        f'<text x="{x0 - 38}" y="{y(v) + 4:.1f}" font-size="12" fill="#98a2b3">{v:.0f}</text>' for v in ticks)
+    ty = y(data["target"])
     target = f'<line x1="{x0}" x2="{x1}" y1="{ty:.1f}" y2="{ty:.1f}" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5 5"/>'
-    dots = "".join(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.2" fill="#6d5df6" stroke="#fff" stroke-width="2"/>' for px, py in pts)
+    dots = "".join(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.2" fill="#6d5df6" stroke="#fff" stroke-width="2"><title>{lb}: {v:.1f}%</title></circle>'
+                   for (px, py), lb, v in zip(pts, labels, vals))
     xl = "".join(f'<text x="{px:.1f}" y="{H - 8}" font-size="12" fill="#98a2b3" text-anchor="middle">{lb}</text>'
                  for (px, _), lb in zip(pts, labels))
     return (
-        f'<svg class="u-trend-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg"><defs>'
+        f'<svg class="u-trend-svg pd-trend-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg"><defs>'
         f'<linearGradient id="utg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6d5df6" stop-opacity=".22"/>'
         f'<stop offset="1" stop-color="#6d5df6" stop-opacity=".02"/></linearGradient></defs>{grid}{target}'
         f'<path d="{area}" fill="url(#utg)"/><path d="{line}" fill="none" stroke="#6d5df6" stroke-width="2.4" stroke-linecap="round"/>'
@@ -331,20 +264,27 @@ def trend_svg(width: int = 1000, height: int = 250) -> str:
     )
 
 
-def trend_card() -> str:
-    T = TREND
+def trend_metrics(T: dict, prefix: str = "u") -> str:
+    """The four figures under the trend chart (`prefix` is the page's CSS class prefix)."""
+    cell = lambda label, cls, value, note_cls, note: (  # noqa: E731
+        f'<div class="{prefix}-metric"><small>{label}</small><div class="row"><b class="{cls}">{value}<em class="{note_cls}">{note}</em></b></div></div>')
+    delta, gap = T["delta"], T["vs_target"]
+    return (f'<div class="{prefix}-metrics">'
+            + cell("AVG. RATE", "", f'{T["avg"]:.1f}%', "up" if delta >= 0 else "down", f"{delta:+.1f}%")
+            + cell("BEST MONTH", "", esc(T["best_month"]), "up", f'{T["best_value"]:.0f}%')
+            + cell("CURRENT STREAK", "", f'{T["streak"]} day{"s" if T["streak"] != 1 else ""}', "muted", "On time")
+            + cell("VS TARGET", "up" if gap >= 0 else "down", f"{gap:+.1f}%", "muted", f'{"Above" if gap >= 0 else "Below"} {T["target"]}%')
+            + "</div>")
+
+
+def trend_card(T: dict) -> str:
+    body = (trend_svg(T, 1450, 290) + trend_metrics(T)) if T["values"] else '<div class="u-empty">No attendance recorded yet.</div>'
     return compact(f"""
     <div class="u"><div class="u-card">
     <div style="display:flex;justify-content:space-between;align-items:flex-start">
     <div><h3 class="u-ct">Attendance trend</h3><p class="u-cs">Monthly attendance rate vs {T["target"]}% target</p></div>
     <div class="u-legend2"><span><i class="d"></i>Attendance %</span><span><i class="l"></i>Target {T["target"]}%</span></div></div>
-    {trend_svg(1450, 290)}
-    <div class="u-metrics">
-    <div class="u-metric"><small>AVG. RATE</small><div class="row"><b>{T["avg"]}<em class="up">{T["avg_delta"]}</em></b></div></div>
-    <div class="u-metric"><small>BEST MONTH</small><div class="row"><b>{T["best_month"]}<em class="up">{T["best_value"]}</em></b></div></div>
-    <div class="u-metric"><small>CURRENT STREAK</small><div class="row"><b>{T["streak"]}<em class="muted">On time</em></b></div></div>
-    <div class="u-metric"><small>VS TARGET</small><div class="row"><b class="down">{T["vs_target"]}<em class="muted">Below {T["target"]}%</em></b></div></div>
-    </div></div></div>
+    {body}</div></div>
     """)
 
 

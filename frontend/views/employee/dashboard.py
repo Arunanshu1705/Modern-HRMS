@@ -1,120 +1,20 @@
 """
-Employee Dashboard for PeopleHub HRMS.
-
-Renders the dashboard *content area* only (greeting, stat cards, today's attendance,
-attendance calendar, trend chart, leave requests, quick access, announcements, AI card).
-The sidebar / top bar / floating AI button belong to the app shell.
-
-Usage:
-    from views.dashboard import render_dashboard
-    render_dashboard()
-
-All demo numbers live in the MOCK section below - swap them for real service calls.
+Employee dashboard: greeting, stat cards, today's attendance, calendar, trend, leave requests,
+quick access, announcements. The sidebar / top bar / floating AI button belong to the app shell.
 """
 import calendar
-import html as html_lib
 from datetime import date, datetime
 
 import streamlit as st
 
-# ======================================================================================
-# MOCK DATA  (replace with real service calls)
-# ======================================================================================
-WEATHER = "24°C, Sunny"
-LEAVE_BALANCE = {"remaining": 12, "total": 24}
-NEXT_HOLIDAY = {"date": "May 1, 2025", "name": "Labor Day", "in_days": 11}
-PAYSLIP = {"period": "April 2025", "note": "Latest payslip is ready"}
-SHIFT = {"name": "Morning Shift", "place": "Office", "hours": 8}
+from services.api_client import guarded
+from utils import me
+from utils.store import announcements, fmt_range
+from utils.ui import compact, esc, icon, trend_metrics, trend_svg
 
-TREND = {  # monthly attendance rate (%)
-    "labels": ["Nov", "Dec", "Jan", "Feb", "Mar", "Apr"],
-    "values": [77.5, 84.5, 80.5, 92.5, 91.0, 95.5],
-    "target": 95,
-    "avg": "89.6%", "avg_delta": "+2.3%",
-    "best_month": "April", "best_value": "96%",
-    "streak": "12 days",
-    "vs_target": "-5.4%",
-}
-LEAVE_REQUESTS = [
-    {"title": "Annual Leave", "when": "Apr 24 - Apr 26", "status": "Approved", "icon": "send"},
-    {"title": "Work from Home", "when": "May 2, 2025", "status": "Pending", "icon": "clock"},
-    {"title": "Sick Leave", "when": "Mar 18, 2025", "status": "Approved", "icon": "calendar"},
-]
-ANNOUNCEMENT = {
-    "tag": "COMPANY NEWS",
-    "title": "Quarterly All-Hands Meeting",
-    "body": "Join us this Friday for Q1 highlights, team wins, and what's coming next.",
-    "meta": "April 18, 2025 · 2 min read",
-}
-HOLIDAYS = {(5, 1), (1, 26), (8, 15), (10, 2), (12, 25)}  # (month, day) shown as purple dots
-
-
-def get_month_statuses(year: int, month: int, today: date) -> dict:
-    """day -> 'present' | 'late' | 'absent' | 'holiday'. Demo logic, replace with real data."""
-    out = {}
-    for d in range(1, calendar.monthrange(year, month)[1] + 1):
-        dt = date(year, month, d)
-        if (month, d) in HOLIDAYS:
-            out[d] = "holiday"
-        elif dt.weekday() >= 5 or dt > today:
-            continue
-        elif d % 13 == 0:
-            out[d] = "absent"
-        elif d % 7 == 2:
-            out[d] = "late"
-        else:
-            out[d] = "present"
-    return out
-
-
-def get_leave_requests(limit: int = 3) -> list:
-    """Recent leave requests. Reads st.session_state.leave_requests (list of dicts with the keys
-    'Leave Type', 'Date Range', 'Status' - the same shape the Leave page uses); falls back to mock data."""
-    rows = st.session_state.get("leave_requests")
-    if not rows:
-        return LEAVE_REQUESTS[:limit]
-    icons = {"annual": "send", "work": "clock", "sick": "calendar"}
-    out = []
-    for r in rows[:limit]:
-        kind = str(r.get("Leave Type", "")).lower()
-        out.append({
-            "title": r.get("Leave Type", "Leave"),
-            "when": str(r.get("Date Range", "")).replace("–", "-"),
-            "status": r.get("Status", "Pending"),
-            "icon": next((v for k, v in icons.items() if kind.startswith(k)), "file"),
-        })
-    return out
-
-
-# ======================================================================================
-# ICONS (lucide-style, stroke based)
-# ======================================================================================
-ICONS = {
-    "check": '<polyline points="20 6 9 17 4 12"/>',
-    "send": '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
-    "calendar": '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
-    "file": '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>',
-    "chev": '<path d="m9 18 6-6-6-6"/>',
-    "clock": '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
-    "megaphone": '<path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
-    "user": '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
-    "award": '<circle cx="12" cy="8" r="6"/><path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11"/>',
-    "sparkles": '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.7 1.8 1.8.7-1.8.7L19 20l-.7-1.8-1.8-.7 1.8-.7z"/>',
-    "plus": '<path d="M12 5v14M5 12h14"/>',
-}
-
-
-def icon(name: str, size: int = 20, color: str = "currentColor", sw: float = 1.8) -> str:
-    return (
-        f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="{color}" '
-        f'stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round">{ICONS[name]}</svg>'
-    )
-
-
-def _compact(s: str) -> str:
-    """Strip indentation / blank lines so Markdown never turns HTML into a code block."""
-    return "\n".join(line.strip() for line in s.splitlines() if line.strip())
-
+SHIFT_HOURS = 8
+DOTS = {"present": "present", "late": "late", "half_day": "late", "absent": "absent", "holiday": "holiday", "on_leave": "holiday"}
+LEAVE_ICONS = {"annual": "send", "work": "clock", "sick": "calendar"}
 
 # ======================================================================================
 # CSS
@@ -295,97 +195,57 @@ CSS = """
 # ======================================================================================
 # Pieces
 # ======================================================================================
-def _smooth_path(pts):
-    """Catmull-Rom -> cubic bezier path through all points."""
-    d = f"M {pts[0][0]:.1f} {pts[0][1]:.1f}"
-    for i in range(len(pts) - 1):
-        p0 = pts[i - 1] if i > 0 else pts[i]
-        p1, p2 = pts[i], pts[i + 1]
-        p3 = pts[i + 2] if i + 2 < len(pts) else p2
-        c1 = (p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6)
-        c2 = (p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6)
-        d += f" C {c1[0]:.1f} {c1[1]:.1f}, {c2[0]:.1f} {c2[1]:.1f}, {p2[0]:.1f} {p2[1]:.1f}"
-    return d
-
-
-def trend_svg() -> str:
-    W, H, x0, x1, top, bot = 1000, 250, 95, 960, 22, 192
-    vals, labels = TREND["values"], TREND["labels"]
-
-    def y(v):  # 70..100 -> bottom..top
-        return top + (100 - v) / 30 * (bot - top)
-
-    xs = [x0 + i * (x1 - x0) / (len(vals) - 1) for i in range(len(vals))]
-    pts = list(zip(xs, [y(v) for v in vals]))
-    line = _smooth_path(pts)
-    area = f"{line} L {pts[-1][0]:.1f} {bot} L {pts[0][0]:.1f} {bot} Z"
-    grid = "".join(
-        f'<line x1="{x0}" x2="{x1}" y1="{y(v):.1f}" y2="{y(v):.1f}" stroke="#eef1f7" stroke-width="1"/>'
-        f'<text x="{x0 - 38}" y="{y(v) + 4:.1f}" font-size="12" fill="#98a2b3">{v}</text>'
-        for v in (100, 90, 80, 70)
-    )
-    target = (
-        f'<line x1="{x0}" x2="{x1}" y1="{y(TREND["target"]):.1f}" y2="{y(TREND["target"]):.1f}" '
-        f'stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5 5"/>'
-    )
-    dots = "".join(
-        f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.2" fill="#6d5df6" stroke="#fff" stroke-width="2"/>'
-        for i, (px, py) in enumerate(pts)
-        if i in (0, 1, 2, 3, 4, 5)
-    )
-    xl = "".join(
-        f'<text x="{px:.1f}" y="{H - 8}" font-size="12" fill="#98a2b3" text-anchor="middle">{lb}</text>'
-        for (px, _), lb in zip(pts, labels)
-    )
-    return (
-        f'<svg class="pd-trend-svg" viewBox="0 0 {W} {H}" xmlns="http://www.w3.org/2000/svg">'
-        f'<defs><linearGradient id="tg" x1="0" y1="0" x2="0" y2="1">'
-        f'<stop offset="0" stop-color="#6d5df6" stop-opacity=".22"/><stop offset="1" stop-color="#6d5df6" stop-opacity=".02"/>'
-        f'</linearGradient></defs>{grid}{target}'
-        f'<path d="{area}" fill="url(#tg)"/><path d="{line}" fill="none" stroke="#6d5df6" stroke-width="2.4" stroke-linecap="round"/>'
-        f'{dots}{xl}</svg>'
-    )
-
-
 def header_and_stats(now: datetime, name: str, checkin: datetime | None) -> str:
-    hour = now.hour
-    greet = "Good morning" if hour < 12 else "Good afternoon" if hour < 17 else "Good evening"
+    greet = "Good morning" if now.hour < 12 else "Good afternoon" if now.hour < 17 else "Good evening"
     att_val, att_note = ("Present", f"Checked in at {checkin:%I:%M %p}") if checkin else ("Not yet", "You haven't checked in today")
-    pct = LEAVE_BALANCE["remaining"] / LEAVE_BALANCE["total"] * 100
-    return _compact(f"""
+
+    balances = me.leave_balances()
+    annual = next((b for b in balances if b["type"].lower().startswith("annual")), balances[0] if balances else None)
+    if annual:
+        leave_val, leave_note = f'{annual["remaining"]} Days', f'{annual["type"]} · of {annual["total"]}'
+        pct = annual["remaining"] / annual["total"] * 100 if annual["total"] else 0
+    else:
+        leave_val, leave_note, pct = "—", "No leave types set up", 0
+
+    nxt = me.next_holiday()
+    if nxt:
+        n = (nxt[0] - now.date()).days
+        hol_val = f"{nxt[0]:%b} {nxt[0].day}, {nxt[0].year}"
+        hol_note = f'{nxt[1]} · {"Today" if n == 0 else "Tomorrow" if n == 1 else f"In {n} days"}'
+    else:
+        hol_val, hol_note = "—", "No upcoming holidays"
+    paid = next((p for p in me.payroll() if p["status"] == "Paid"), None)
+    pay_val, pay_note = (f'{paid["month"][:3]} {paid["year"]}', "Latest payslip is ready") if paid else ("—", "No payslips yet")
+
+    def stat(slug, tone, ic, label, value, note, extra=""):
+        return (f'<div class="pd-card pd-stat go go-{slug}"><div class="pd-ico c-{tone}" style="width:52px;height:52px">{icon(ic, 24)}</div>'
+                f'<div class="pd-stat-body"><div class="pd-stat-label">{label}</div><div class="pd-stat-value">{esc(value)}</div>'
+                f'<div class="pd-stat-note">{esc(note)}</div></div><div class="pd-stat-go">{icon("chev", 16)}</div>{extra}</div>')
+
+    return compact(f"""
     <div class="pd">
     <div class="pd-top">
     <div>
     <div class="pd-eyebrow">EMPLOYEE DASHBOARD</div>
-    <h1 class="pd-hello">{greet}, {html_lib.escape(name)}! 👋</h1>
+    <h1 class="pd-hello">{greet}, {esc(name)}! 👋</h1>
     <p class="pd-hello-sub">Here's what's happening with your HR today.</p>
     </div>
     <div class="pd-date">
     <div class="pd-datebox"><b>{now.day}</b><span>{now:%b}</span></div>
-    <div><div class="pd-date-main">{now:%A, %B} {now.day}</div><div class="pd-date-sub">{now:%I:%M %p} · {WEATHER}</div></div>
+    <div><div class="pd-date-main">{now:%A, %B} {now.day}</div><div class="pd-date-sub">{now:%I:%M %p}</div></div>
     </div>
     </div>
     <div class="pd-stats">
-    <div class="pd-card pd-stat go go-attendance"><div class="pd-ico c-green" style="width:52px;height:52px">{icon("check", 24)}</div>
-    <div class="pd-stat-body"><div class="pd-stat-label">ATTENDANCE</div><div class="pd-stat-value">{att_val}</div><div class="pd-stat-note">{att_note}</div></div>
-    <div class="pd-stat-go">{icon("chev", 16)}</div></div>
-    <div class="pd-card pd-stat go go-leave"><div class="pd-ico c-purple">{icon("send", 24)}</div>
-    <div class="pd-stat-body"><div class="pd-stat-label">LEAVE BALANCE</div><div class="pd-stat-value">{LEAVE_BALANCE["remaining"]} Days</div><div class="pd-stat-note">of {LEAVE_BALANCE["total"]} days remaining</div></div>
-    <div class="pd-stat-go">{icon("chev", 16)}</div><div class="pd-bar" style="width:{pct:.0f}%"></div></div>
-    <div class="pd-card pd-stat go go-holidays"><div class="pd-ico c-amber">{icon("calendar", 24)}</div>
-    <div class="pd-stat-body"><div class="pd-stat-label">NEXT HOLIDAY</div><div class="pd-stat-value">{NEXT_HOLIDAY["date"]}</div><div class="pd-stat-note">{NEXT_HOLIDAY["name"]} · In {NEXT_HOLIDAY["in_days"]} days</div></div>
-    <div class="pd-stat-go">{icon("chev", 16)}</div></div>
-    <div class="pd-card pd-stat go go-payroll"><div class="pd-ico c-blue">{icon("file", 24)}</div>
-    <div class="pd-stat-body"><div class="pd-stat-label">MY PAYSLIP</div><div class="pd-stat-value">{PAYSLIP["period"]}</div><div class="pd-stat-note">{PAYSLIP["note"]}</div></div>
-    <div class="pd-stat-go">{icon("chev", 16)}</div></div>
+    {stat("attendance", "green", "check", "ATTENDANCE", att_val, att_note)}
+    {stat("leave", "purple", "send", "LEAVE BALANCE", leave_val, leave_note, f'<div class="pd-bar" style="width:{pct:.0f}%"></div>')}
+    {stat("holidays", "amber", "calendar", "NEXT HOLIDAY", hol_val, hol_note)}
+    {stat("payroll", "blue", "file", "MY PAYSLIP", pay_val, pay_note)}
     </div>
     </div>
     """)
 
 
-def attendance_card(now: datetime):
-    checkin = st.session_state.get("checked_in")
-    checkout = st.session_state.get("checked_out")
+def attendance_card(now: datetime, checkin: datetime | None, checkout: datetime | None):
     working = checkin is not None and checkout is None
     state = "in" if working else "done" if checkout else "notin"
 
@@ -393,7 +253,7 @@ def attendance_card(now: datetime):
         if checkin:
             end = checkout or now
             hrs = max((end - checkin).total_seconds() / 3600, 0)
-            pct = min(hrs / SHIFT["hours"] * 100, 100)
+            pct = min(hrs / SHIFT_HOURS * 100, 100)
             status_chip = "Checked in" if working else "Shift completed"
             wk_label = "In progress" if working else "Completed"
             wk_note = "Shift tracking active" if working else f"Total {hrs:.1f} hrs worked"
@@ -403,11 +263,11 @@ def attendance_card(now: datetime):
             pct, status_chip, wk_label, wk_note = 0, "Not checked in", "Not started", "Check in to start tracking"
             in_val, in_note, out_val, out_note = "— —", "Not yet", "— —", "Pending"
 
-        st.markdown(_compact(f"""
+        st.markdown(compact(f"""
         <div class="pd">
         <div class="pd-att-head"><div><div class="pd-att-title">TODAY'S ATTENDANCE</div><div class="pd-att-date">{now:%A, %b} {now.day}</div></div>
         <span class="pd-chip">{status_chip}</span></div>
-        <div class="pd-shift"><div class="pd-shift-l">{icon("clock", 16)} {SHIFT["name"]}</div><span class="pd-chip">{SHIFT["place"]}</span></div>
+        <div class="pd-shift"><div class="pd-shift-l">{icon("clock", 16)} Working day</div><span class="pd-chip">{SHIFT_HOURS} hours</span></div>
         <div class="pd-time"><small>CURRENT TIME</small><b>{now:%I:%M %p}</b></div>
         <div class="pd-io">
         <div class="pd-iob"><small>CHECK IN</small><b>{in_val}</b><span>{in_note}</span></div>
@@ -417,16 +277,11 @@ def attendance_card(now: datetime):
         """), unsafe_allow_html=True)
 
         if not checkin:
-            st.button("Check In Now  →", key="btn_checkin", use_container_width=True,
-                      on_click=lambda: st.session_state.update(checked_in=datetime.now(), checked_out=None))
+            st.button("Check In Now  →", key="btn_checkin", use_container_width=True, on_click=guarded(me.check_in))
         elif working:
-            st.button("Check Out Now  ←", key="btn_checkout", use_container_width=True,
-                      on_click=lambda: st.session_state.update(checked_out=datetime.now()))
-        else:
-            st.button("Start new shift", key="btn_checkout", use_container_width=True,
-                      on_click=lambda: st.session_state.update(checked_in=None, checked_out=None))
+            st.button("Check Out Now  ←", key="btn_checkout", use_container_width=True, on_click=guarded(me.check_out))
 
-        st.markdown(_compact(f"""
+        st.markdown(compact(f"""
         <div class="pd"><div class="pd-work">
         <div class="pd-work-top"><span>{icon("clock", 14)} Working hours</span><span>{wk_label}</span></div>
         <div class="pd-track"><i style="width:{pct:.0f}%"></i></div><small>{wk_note}</small>
@@ -439,8 +294,8 @@ def calendar_card(today: date):
     idx = today.year * 12 + today.month - 1 + st.session_state.cal_offset
     year, month = divmod(idx, 12)
     month += 1
-    statuses = get_month_statuses(year, month, today)
-    counts = {k: sum(1 for v in statuses.values() if v == k) for k in ("present", "late", "absent", "holiday")}
+    statuses = {day.day: d["status"] for day, d in me.month_days(year, month).items()}
+    counts = me.counts(me.month_days(year, month))
 
     cells = "".join(f'<div class="pd-dow">{d}</div>' for d in ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"))
     cal = calendar.Calendar(firstweekday=6)
@@ -449,14 +304,14 @@ def calendar_card(today: date):
             cells += f'<div class="pd-day dim">{dt.day}<i class="none"></i></div>'
             continue
         st_ = statuses.get(dt.day)
-        dot = f'<i class="dot-{st_}"></i>' if st_ else '<i class="none"></i>'
+        dot = f'<i class="dot-{DOTS[st_]}"></i>' if st_ else '<i class="none"></i>'
         cls = "pd-day today" if dt == today else "pd-day"
         cells += f'<div class="{cls}">{dt.day}{dot}</div>'
 
     with st.container(key="pc_cal"):
         with st.container(horizontal=True, key="cal_head", horizontal_alignment="distribute"):
-            st.markdown(_compact("""
-            <div class="pd"><h3 class="pd-ctitle">Attendance overview</h3><p class="pd-csub">Your activity this month</p></div>
+            st.markdown(compact("""
+            <div class="pd"><h3 class="pd-ctitle">Attendance overview</h3><p class="pd-csub">Your activity by month</p></div>
             """), unsafe_allow_html=True)
             with st.container(horizontal=True, key="cal_nav", vertical_alignment="center"):
                 st.button("‹", key="cal_prev",
@@ -464,45 +319,47 @@ def calendar_card(today: date):
                 st.markdown(f"{calendar.month_name[month]} {year}")
                 st.button("›", key="cal_next",
                           on_click=lambda: st.session_state.update(cal_offset=st.session_state.cal_offset + 1))
-        st.markdown(_compact(f"""
+        st.markdown(compact(f"""
         <div class="pd"><div class="pd-cal">{cells}</div>
         <div class="pd-legend">
         <span><i style="background:#10b981"></i>Present <b>{counts["present"]}</b></span>
         <span><i style="background:#f59e0b"></i>Late <b>{counts["late"]}</b></span>
         <span><i style="background:#ef4444"></i>Absent <b>{counts["absent"]}</b></span>
-        <span><i style="background:#7c4dff"></i>Holiday <b>{counts["holiday"]}</b></span>
+        <span><i style="background:#7c4dff"></i>Holiday / leave <b>{counts["holiday"] + counts["on_leave"]}</b></span>
         </div></div>
         """), unsafe_allow_html=True)
 
 
 def lower_sections() -> str:
     leave_rows = "".join(
-        f'<div class="pd-lr go go-leave"><div class="pd-ico">{icon(r["icon"], 18)}</div>'
-        f'<div><div class="pd-lr-t">{r["title"]}</div><div class="pd-lr-s">{r["when"]}</div></div>'
+        f'<div class="pd-lr go go-leave"><div class="pd-ico">{icon(next((v for k, v in LEAVE_ICONS.items() if r["type"].lower().startswith(k)), "file"), 18)}</div>'
+        f'<div><div class="pd-lr-t">{esc(r["type"])}</div><div class="pd-lr-s">{esc(fmt_range(r))}</div></div>'
         f'<span class="pd-pill pill-{r["status"].lower()}">{r["status"]}</span></div>'
-        for r in get_leave_requests()
-    )
+        for r in me.leave_requests()[:3]
+    ) or '<div class="pd-csub">You have no leave requests yet.</div>'
     quick = [("Apply Leave", "calendar", "c-purple", "leave"), ("View Payslip", "file", "c-blue", "payroll"),
              ("Update Profile", "user", "c-teal", "cv"), ("My Skills & CV", "award", "c-amber", "cv")]
     quick_html = "".join(
-        f'<div class="pd-qt go go-{g}"><div class="pd-ico {c}">{icon(i, 20)}</div><div class="pd-qt-t">{t}</div>'
+        f'<div class="pd-qt go go-{g}"><div class="pd-ico {c}">{icon(i, 20)}</div><div class="pd-qt-t">{esc(t)}</div>'
         f'<span class="go">{icon("chev", 16)}</span></div>'
         for t, i, c, g in quick
     )
-    T = TREND
-    return _compact(f"""
+    news = announcements()
+    if news:
+        a = news[0]
+        ann = (f'<span class="pd-tag">{esc(a["cat"].upper())}</span><div class="pd-ann-t">{esc(a["title"])}</div>'
+               f'<div class="pd-ann-b">{esc(a["body"])}</div><div class="pd-ann-m">{a["date"]:%B} {a["date"].day}, {a["date"].year}</div>')
+    else:
+        ann = '<div class="pd-ann-b">No announcements right now.</div>'
+    T = me.trend()
+    chart = trend_svg(T) + trend_metrics(T, "pd") if T["values"] else '<p class="pd-csub">No attendance recorded yet.</p>'
+    return compact(f"""
     <div class="pd">
     <div class="pd-grid2">
     <div class="pd-card">
     <div class="pd-head"><div><h3 class="pd-ctitle">Attendance trend</h3><p class="pd-csub">Monthly attendance rate vs {T["target"]}% target</p></div>
     <div class="pd-legend2"><span><i class="d"></i>Attendance %</span><span><i class="l"></i>Target {T["target"]}%</span></div></div>
-    {trend_svg()}
-    <div class="pd-metrics">
-    <div class="pd-metric"><small>AVG. RATE</small><div class="row"><b>{T["avg"]}<em class="up">{T["avg_delta"]}</em></b></div></div>
-    <div class="pd-metric"><small>BEST MONTH</small><div class="row"><b>{T["best_month"]}<em class="up">{T["best_value"]}</em></b></div></div>
-    <div class="pd-metric"><small>CURRENT STREAK</small><div class="row"><b>{T["streak"]}<em class="muted">On time</em></b></div></div>
-    <div class="pd-metric"><small>VS TARGET</small><div class="row"><b class="down">{T["vs_target"]}<em class="muted">Below {T["target"]}%</em></b></div></div>
-    </div></div>
+    {chart}</div>
     <div class="pd-card pd-leave">
     <div class="pd-head"><div><h3 class="pd-ctitle">Leave requests</h3><p class="pd-csub">Recent applications</p></div><span class="pd-link go go-leave">View all {icon("chev", 14)}</span></div>
     <div style="margin-top:22px">{leave_rows}</div>
@@ -513,9 +370,7 @@ def lower_sections() -> str:
     <div class="pd-card"><h3 class="pd-ctitle">Quick access</h3><p class="pd-csub">Frequently used services</p><div class="pd-qa">{quick_html}</div></div>
     <div class="pd-card">
     <div class="pd-head"><div><h3 class="pd-ctitle">Announcements</h3><p class="pd-csub">Latest from PeopleHub</p></div><span class="pd-link go go-announcements">View all {icon("chev", 14)}</span></div>
-    <div class="pd-ann go go-announcements"><div class="pd-ico c-purple">{icon("megaphone", 22)}</div>
-    <div><span class="pd-tag">{ANNOUNCEMENT["tag"]}</span><div class="pd-ann-t">{ANNOUNCEMENT["title"]}</div>
-    <div class="pd-ann-b">{ANNOUNCEMENT["body"]}</div><div class="pd-ann-m">{ANNOUNCEMENT["meta"]}</div></div></div>
+    <div class="pd-ann go go-announcements"><div class="pd-ico c-purple">{icon("megaphone", 22)}</div><div>{ann}</div></div>
     </div>
     <div class="pd-ai go go-ai"><div class="pd-ai-ic">{icon("sparkles", 40, "#fff", 1.6)}</div>
     <div><small>PEOPLEHUB AI</small><h3 class="pd-ai-t">Your HR questions, answered instantly.</h3>
@@ -526,26 +381,18 @@ def lower_sections() -> str:
     """)
 
 
-# ======================================================================================
-# Entry point
-# ======================================================================================
-def render_dashboard():
+def render_employee_dashboard():
     now = datetime.now()
-    name = st.session_state.get("employee_name", "John")
-    checkin = st.session_state.get("checked_in")
+    checkin, checkout = me.today_punch()
 
     st.markdown(CSS, unsafe_allow_html=True)
-    st.markdown(header_and_stats(now, name, checkin), unsafe_allow_html=True)
+    st.markdown(header_and_stats(now, me.profile()["first"], checkin), unsafe_allow_html=True)
 
     st.markdown('<div style="height:0"></div>', unsafe_allow_html=True)
     left, right = st.columns([43, 57], gap="medium")
     with left:
-        attendance_card(now)
+        attendance_card(now, checkin, checkout)
     with right:
         calendar_card(now.date())
 
     st.markdown(lower_sections(), unsafe_allow_html=True)
-
-
-# Alias so the app router can import it under the name it already uses.
-render_employee_dashboard = render_dashboard

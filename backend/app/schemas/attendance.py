@@ -1,4 +1,5 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+import datetime as dt
 from typing import Optional
 from datetime import datetime, time
 from app.models.attendance import AttendanceStatus
@@ -7,20 +8,8 @@ from app.models.attendance import AttendanceStatus
 class AttendanceBase(BaseModel):
     """Base attendance schema."""
     date: datetime
-    check_in: time
+    check_in: Optional[time] = None
     check_out: Optional[time] = None
-    notes: Optional[str] = None
-
-
-class AttendanceCreate(AttendanceBase):
-    """Schema for creating attendance record."""
-    employee_id: int
-
-
-class AttendanceUpdate(BaseModel):
-    """Schema for updating attendance record."""
-    check_out: Optional[time] = None
-    status: Optional[AttendanceStatus] = None
     notes: Optional[str] = None
 
 
@@ -34,8 +23,7 @@ class AttendanceResponse(AttendanceBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class CheckInResponse(BaseModel):
@@ -72,3 +60,37 @@ class AttendanceAnalytics(BaseModel):
     on_leave_days: int
     average_working_hours: float
     attendance_percentage: float
+
+
+class DayStatus(BaseModel):
+    """One calendar day for one employee."""
+    date: dt.date
+    status: Optional[str] = None  # present, late, half_day, absent, on_leave, holiday or None
+    check_in: Optional[time] = None
+    check_out: Optional[time] = None
+    working_hours: float = 0.0
+
+
+class EmployeeDay(DayStatus):
+    """One day of one employee, for the HR attendance table."""
+    employee_id: int
+    employee_name: str
+    employee_code: str
+    department_name: Optional[str] = None
+
+
+class AttendanceDayUpdate(BaseModel):
+    """HR correction of one employee's day."""
+    date: dt.date
+    absent: bool = False
+    check_in: Optional[time] = None
+    check_out: Optional[time] = None
+    notes: Optional[str] = Field(None, max_length=500)
+
+    @model_validator(mode="after")
+    def _check_times(self):
+        if not self.absent and self.check_in is None:
+            raise ValueError("Check-in time is required unless the employee was absent")
+        if self.check_in and self.check_out and self.check_out <= self.check_in:
+            raise ValueError("Check-out must be after check-in")
+        return self

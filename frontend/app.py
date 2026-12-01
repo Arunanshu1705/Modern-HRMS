@@ -11,6 +11,8 @@ import streamlit as st
 st.set_page_config(page_title="PeopleHub", layout="wide", initial_sidebar_state="expanded")
 
 from components.chatbot_widget import render_admin_assistant, render_ai_assistant, render_chat_widget  # noqa: E402
+from services.api_client import ApiError, clear_cache, show_flash  # noqa: E402
+from services.auth_service import end_expired_session, logout  # noqa: E402
 from utils.admin_layout import render_admin_shell  # noqa: E402
 from utils.layout import render_shell  # noqa: E402
 from utils.ui import ensure_state  # noqa: E402
@@ -55,31 +57,42 @@ ADMIN_PAGES = {
 }
 
 
-def render_admin_portal():
-    page = st.session_state.get("current_page", "Overview")
-    if page not in ADMIN_PAGES:  # e.g. "Dashboard" set by the sign-in page
-        page = st.session_state.current_page = "Overview"
-    render_admin_shell(page)
-    ADMIN_PAGES[page]()
+def _page(pages: dict, default: str) -> str:
+    page = st.session_state.get("current_page", default)
+    if page not in pages:
+        page = st.session_state.current_page = default
+    return page
 
 
-def main():
+def render_portal() -> None:
+    if st.session_state.get("user_role") == "HR / Admin":
+        page = _page(ADMIN_PAGES, "Overview")
+        render_admin_shell(page)
+        show_flash()
+        ADMIN_PAGES[page]()
+        return
+    page = _page(EMPLOYEE_PAGES, "Dashboard")
+    ensure_state()
+    render_shell(page)
+    show_flash()
+    EMPLOYEE_PAGES[page]()
+    render_chat_widget()
+
+
+def main() -> None:
+    end_expired_session()  # a button callback may have found the token expired
     if not st.session_state.get("authenticated"):
         render_auth_view()
         return
-
-    if st.session_state.get("user_role") == "HR / Admin":
-        render_admin_portal()
-        return
-
-    ensure_state()
-    page = st.session_state.get("current_page", "Dashboard")
-    if page not in EMPLOYEE_PAGES:
-        page = st.session_state.current_page = "Dashboard"
-
-    render_shell(page)
-    EMPLOYEE_PAGES[page]()
-    render_chat_widget()
+    try:
+        render_portal()
+    except ApiError as exc:
+        if end_expired_session():
+            st.rerun()
+        st.error(str(exc))
+        c1, c2, _ = st.columns([1, 1, 4])
+        c1.button("Try again", on_click=clear_cache, use_container_width=True)
+        c2.button("Sign out", key="err_signout", on_click=logout, use_container_width=True)
 
 
 main()

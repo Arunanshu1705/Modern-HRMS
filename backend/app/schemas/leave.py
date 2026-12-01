@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional
 from datetime import datetime, date
 from app.models.leave import LeaveStatus
@@ -18,6 +18,14 @@ class LeaveTypeCreate(LeaveTypeBase):
     pass
 
 
+class LeaveTypeUpdate(BaseModel):
+    """Schema for changing a leave policy."""
+    name: Optional[str] = Field(None, min_length=1, max_length=50)
+    description: Optional[str] = None
+    days_allowed: Optional[int] = Field(None, ge=0, le=366)
+    is_paid: Optional[bool] = None
+
+
 class LeaveTypeResponse(LeaveTypeBase):
     """Schema for leave type response."""
     id: int
@@ -25,8 +33,7 @@ class LeaveTypeResponse(LeaveTypeBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class LeaveBalanceBase(BaseModel):
@@ -36,7 +43,7 @@ class LeaveBalanceBase(BaseModel):
     year: int
     total_days: int = Field(..., ge=0)
     used_days: int = Field(..., ge=0)
-    remaining_days: int = Field(..., ge=0)
+    remaining_days: int
 
 
 class LeaveBalanceResponse(LeaveBalanceBase):
@@ -46,9 +53,9 @@ class LeaveBalanceResponse(LeaveBalanceBase):
     created_at: datetime
     updated_at: datetime
     leave_type_name: Optional[str] = None
+    pending_days: int = 0
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class LeaveRequestBase(BaseModel):
@@ -56,7 +63,7 @@ class LeaveRequestBase(BaseModel):
     leave_type_id: int
     start_date: date
     end_date: date
-    reason: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1, max_length=1000)
 
 
 class LeaveRequestCreate(LeaveRequestBase):
@@ -85,8 +92,7 @@ class LeaveRequestResponse(LeaveRequestBase):
     employee_name: Optional[str] = None
     leave_type_name: Optional[str] = None
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class LeaveRequestDetail(LeaveRequestResponse):
@@ -95,5 +101,4 @@ class LeaveRequestDetail(LeaveRequestResponse):
     employee_code: str
     department_name: Optional[str] = None
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

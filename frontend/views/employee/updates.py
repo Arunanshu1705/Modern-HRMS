@@ -6,21 +6,13 @@ from datetime import date, datetime
 
 import streamlit as st
 
+from utils import me
+from utils.store import announcements
 from utils.ui import (
-    HOLIDAYS, card_title, compact, ensure_state, esc, icon, inject_css, month_switcher, page_head,
+    card_title, compact, ensure_state, esc, icon, inject_css, month_switcher, page_head,
 )
 
 CATEGORIES = ["All", "Company", "HR", "Events", "Important"]
-ANNOUNCEMENTS = [  # demo data - replace with a real service call
-    {"cat": "Company", "title": "Quarterly All-Hands Meeting",
-     "body": "Join us this Friday for Q1 highlights, team wins, and a look at what's coming next.", "date": "April 18, 2025"},
-    {"cat": "Important", "title": "Benefits enrollment closes this week",
-     "body": "Review or update your health and wellness benefits before Friday at 5 PM.", "date": "April 16, 2025"},
-    {"cat": "Events", "title": "PeopleHub Spring Social",
-     "body": "Save the date for an evening of great food, conversations and team celebrations.", "date": "April 12, 2025"},
-    {"cat": "HR", "title": "Updated remote work policy",
-     "body": "We've refreshed the hybrid-work guidelines. Please review the changes in the policy hub.", "date": "April 8, 2025"},
-]
 CAT_STYLE = {  # category -> (icon, tile tone, pill class)
     "Company": ("megaphone", "blue", "p-info"), "Important": ("megaphone", "red", "p-bad"),
     "Events": ("calendar", "amber", "p-warn"), "HR": ("user", "green", "p-ok"),
@@ -74,7 +66,7 @@ def render_announcements():
     with st.container(key="ann_filter"):
         choice = st.segmented_control("Category", CATEGORIES, default="All", label_visibility="collapsed", key="ann_cat")
     choice = choice or "All"
-    items = [a for a in ANNOUNCEMENTS if choice == "All" or a["cat"] == choice]
+    items = [a for a in announcements() if choice == "All" or a["cat"] == choice]
     if not items:
         st.markdown('<div class="u"><div class="u-card"><div class="u-empty">No announcements in this category.</div></div></div>',
                     unsafe_allow_html=True)
@@ -85,8 +77,8 @@ def render_announcements():
         <div class="u-ico c-{tone}">{icon(ic, 26)}</div>
         <div class="an-body"><span class="u-pill {pc}">{esc(a["cat"].upper())}</span>
         <h3 class="an-t">{esc(a["title"])}</h3><p class="an-b">{esc(a["body"])}</p>
-        <p class="an-m">By People &amp; Culture · {esc(a["date"])}</p></div>
-        <div class="an-go">{icon("chev", 18)}</div></div></div></div>
+        <p class="an-m">By {esc(a["author"])} · {a["date"]:%B} {a["date"].day}, {a["date"].year}</p></div>
+        </div></div></div>
         """), unsafe_allow_html=True)
 
 
@@ -96,7 +88,7 @@ def render_holidays():
     today = datetime.now().date()
 
     with page_head("Holidays", "Plan ahead with the company holiday calendar."):
-        year_sel = st.selectbox("Year", [today.year, today.year - 1], label_visibility="collapsed", key="hd_year")
+        year_sel = st.selectbox("Year", [today.year, today.year + 1, today.year - 1], label_visibility="collapsed", key="hd_year")
     base = today if year_sel == today.year else date(year_sel, 1, 1)
 
     left, right = st.columns([66, 34], gap="medium")
@@ -105,12 +97,13 @@ def render_holidays():
             with st.container(horizontal=True, key="uchead_hdcal", vertical_alignment="center"):
                 st.markdown(card_title("Holiday calendar"), unsafe_allow_html=True)
                 year, month = month_switcher(f"hd{year_sel}", base)
+            hols = me.holidays(year)  # the month switcher can leave the selected year
             cells = "".join(f'<div class="hd-dow">{d}</div>' for d in ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"))
             for dt in calendar.Calendar(firstweekday=6).itermonthdates(year, month):
                 if dt.month != month:
                     cells += f'<div class="hd-cell dim"><span class="n">{dt.day}</span></div>'
                     continue
-                h = HOLIDAYS.get((dt.month, dt.day))
+                h = hols.get((dt.month, dt.day))
                 cls = "hd-cell today" if dt == today else "hd-cell hol" if h else "hd-cell"
                 extra = f'<i></i><span class="t">{esc(h[0])}</span>' if h and dt != today else ""
                 cells += f'<div class="{cls}"><span class="n">{dt.day}</span>{extra}</div>'
@@ -120,7 +113,7 @@ def render_holidays():
         with st.container(key="uc_hd_list"):
             st.markdown(card_title("Upcoming holidays", "Managed by People & Culture"), unsafe_allow_html=True)
             rows = ""
-            for (m, d), (name, typ) in sorted(HOLIDAYS.items()):
+            for (m, d), (name, typ) in sorted(me.holidays(year_sel).items()):
                 if date(year_sel, m, d) < today:
                     continue
                 rows += (f'<div class="hd-row"><div class="hd-date"><b>{d:02d}</b><span>{calendar.month_abbr[m].upper()}</span></div>'
@@ -129,7 +122,3 @@ def render_holidays():
             if not rows:
                 rows = '<div class="u-empty">No more holidays this year.</div>'
             st.markdown(f'<div class="u" style="margin-top:14px">{rows}</div>', unsafe_allow_html=True)
-
-
-render_employee_announcements = render_announcements
-render_employee_holidays = render_holidays
