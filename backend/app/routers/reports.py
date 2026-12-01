@@ -1,249 +1,299 @@
+import calendar
+from collections import Counter
+from datetime import date, timedelta
+from typing import List, Literal, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-from sqlalchemy import func, and_, extract
-from typing import List, Optional
-from datetime import datetime, date
+from pydantic import BaseModel, ConfigDict, Field
+from datetime import datetime
+from sqlalchemy.orm import Session, joinedload
+
+from app.core.dependencies import get_current_admin, get_or_404
 from app.database.database import get_db
-from app.core.dependencies import get_current_admin
-from app.schemas.attendance import AttendanceAnalytics
-from app.models import Attendance, LeaveRequest, Employee, Payroll, LeaveStatus
+from app.models import (
+    Employee, EmployeeProject, EmployeeStatus, LeaveRequest, LeaveStatus, PaymentStatus, Payroll,
+    Project, SavedReport, User,
+)
+from app.routers.attendance import check_range
+from app.services import attendance as att
 
 router = APIRouter()
 
 
+def _name(employee: Employee) -> dict:
+    return {
+        "employee_id": employee.id,
+        "employee_name": f"{employee.first_name} {employee.last_name}",
+        "employee_code": employee.employee_code,
+        "department": employee.department.name if employee.department else "N/A",
+    }
+
+
+def _percent(part: float, whole: float) -> float:
+    return round(part / whole * 100, 2) if whole else 0
+
+
+def month_range(year: int, month: int) -> tuple[date, date]:
+    return date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
+
+
+def last_months(count: int) -> list[tuple[int, int]]:
+    """[(year, month)] ending with the current month."""
+    today = date.today()
+    base = today.year * 12 + today.month - 1
+    return [((base - k) // 12, (base - k) % 12 + 1) for k in range(count - 1, -1, -1)]
+
+
+def _employees(db: Session, department_id: Optional[int]) -> list[Employee]:
+    employees = att.active_employees(db)
+    if department_id:
+        employees = [e for e in employees if e.department_id == department_id]
+    return employees
+
+
+# ---- Overview ----
+@router.get("/overview")
+def get_overview(
+    db: Session = Depends(get_db), current_user: dict = Depends(get_current_admin)
+):
+    """Everything the HR overview, employee and attendance charts need (admin only)."""
+    today = date.today()
+    employees = att.active_employees(db)
+    total = len(employees)
+
+    headcount = []
+    for year, month in last_months(12):
+        end = month_range(year, month)[1]
+        headcount.append({
+            "year": year, "month": month,
+            "count": sum(1 for e in employees if e.join_date <= end),
+        })
+
+    # Average people per working day, per month, for the last six months.
+    months = last_months(6)
+    start = date(months[0][0], months[0][1], 1)
+    cals = att.calendars(db, employees, start, today)
+    monthly = []
+    for year, month in months:
+        first, last = month_range(year, month)
+        counts, working_days = Counter(), 0
+        day = first
+        while day <= min(last, today):
+            states = Counter(cals[e.id][day][0] for e in employees)
+            attended = sum(states[s] for s in att.ATTENDED)
+            if attended or states["absent"] or states["on_leave"]:
+                working_days += 1
+                counts.update(
+                    present=attended, on_leave=states["on_leave"], absent=states["absent"]
+                )
+            day += timedelta(days=1)
+        divisor = working_days or 1
+        expected = counts["present"] + counts["absent"]
+        monthly.append({
+            "year": year, "month": month,
+            "present": round(counts["present"] / divisor),
+            "on_leave": round(counts["on_leave"] / divisor),
+            "absent": round(counts["absent"] / divisor),
+            "rate": round(counts["present"] / expected * 100, 1) if expected else None,
+        })
+
+    departments = Counter(e.department.name if e.department else "Unassigned" for e in employees)
+    tenure_days = [max((today - e.join_date).days, 0) for e in employees]
+    quarter_start = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
+    open_projects = db.query(Project).filter(
+        Project.is_active.is_(True), Project.status != "Completed"
+    )
+    assigned = (
+        db.query(EmployeeProject.employee_id)
+        .join(Project)
+        .join(Employee, Employee.id == EmployeeProject.employee_id)
+        .filter(Project.is_active.is_(True), Project.status != "Completed", Employee.is_active.is_(True))
+        .distinct()
+        .count()
+    )
+    return {
+        "today": att.day_summary(db, today),
+        "new_this_month": sum(1 for e in employees if e.join_date >= today.replace(day=1)),
+        "new_this_quarter": sum(1 for e in employees if e.join_date >= quarter_start),
+        "average_tenure_years": round(sum(tenure_days) / total / 365.25, 1) if total else 0,
+        "headcount": headcount,
+        "monthly_attendance": monthly,
+        "departments": [{"name": n, "count": c} for n, c in departments.most_common()],
+        "projects": {"active": open_projects.count(), "assigned_employees": assigned},
+        "attention": {
+            "pending_leave": db.query(LeaveRequest).filter_by(status=LeaveStatus.PENDING).count(),
+            "missing_check_outs": len(att.missing_check_outs(db)),
+            "unpaid_payroll": db.query(Payroll).filter(Payroll.status != PaymentStatus.PROCESSED).count(),
+            "pending_accounts": (
+                db.query(User)
+                .join(Employee, Employee.user_id == User.id)
+                .filter(
+                    User.is_active.is_(False), Employee.is_active.is_(True),
+                    Employee.status != EmployeeStatus.INACTIVE,
+                )
+                .count()
+            ),
+        },
+    }
+
+
+# ---- Reports ----
 @router.get("/attendance")
-async def get_attendance_report(
+def get_attendance_report(
     start_date: date,
     end_date: date,
     department_id: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Generate attendance report (admin only)."""
-    query = db.query(Attendance).filter(
-        func.date(Attendance.date) >= start_date,
-        func.date(Attendance.date) <= end_date
-    )
-    
-    attendance_records = query.all()
-    
-    # Calculate statistics
-    total_records = len(attendance_records)
-    present_count = sum(1 for a in attendance_records if a.status == "present")
-    absent_count = sum(1 for a in attendance_records if a.status == "absent")
-    late_count = sum(1 for a in attendance_records if a.status == "late")
-    half_day_count = sum(1 for a in attendance_records if a.status == "half_day")
-    
-    total_hours = sum(a.working_hours for a in attendance_records)
-    average_hours = round(total_hours / total_records, 2) if total_records > 0 else 0
-    
-    # Employee-wise breakdown
-    employee_stats = {}
-    for record in attendance_records:
-        if record.employee_id not in employee_stats:
-            employee = db.query(Employee).filter(Employee.id == record.employee_id).first()
-            employee_stats[record.employee_id] = {
-                "employee_id": record.employee_id,
-                "employee_name": f"{employee.first_name} {employee.last_name}" if employee else "Unknown",
-                "employee_code": employee.employee_code if employee else "Unknown",
-                "department": employee.department.name if employee and employee.department else "N/A",
-                "total_days": 0,
-                "present_days": 0,
-                "absent_days": 0,
-                "late_days": 0,
-                "half_day_days": 0,
-                "total_hours": 0
-            }
-        
-        employee_stats[record.employee_id]["total_days"] += 1
-        employee_stats[record.employee_id]["total_hours"] += record.working_hours
-        
-        if record.status == "present":
-            employee_stats[record.employee_id]["present_days"] += 1
-        elif record.status == "absent":
-            employee_stats[record.employee_id]["absent_days"] += 1
-        elif record.status == "late":
-            employee_stats[record.employee_id]["late_days"] += 1
-        elif record.status == "half_day":
-            employee_stats[record.employee_id]["half_day_days"] += 1
-    
-    # Calculate attendance percentage for each employee
-    for emp_id, stats in employee_stats.items():
-        if stats["total_days"] > 0:
-            stats["attendance_percentage"] = round((stats["present_days"] / stats["total_days"]) * 100, 2)
-            stats["average_hours"] = round(stats["total_hours"] / stats["total_days"], 2)
-        else:
-            stats["attendance_percentage"] = 0
-            stats["average_hours"] = 0
-    
+    check_range(start_date, end_date)
+    employees = _employees(db, department_id)
+    cals = att.calendars(db, employees, start_date, end_date)
+    overall, all_hours, breakdown = Counter(), [], []
+    for employee in employees:
+        counts = att.count_statuses(cals[employee.id])
+        hours = [r.working_hours for _, r in cals[employee.id].values() if r and r.working_hours]
+        overall.update(counts)
+        all_hours += hours
+        breakdown.append({
+            **_name(employee),
+            "present_days": counts["present"],
+            "late_days": counts["late"],
+            "half_day_days": counts["half_day"],
+            "absent_days": counts["absent"],
+            "on_leave_days": counts["on_leave"],
+            "total_hours": round(sum(hours), 2),
+            "average_hours": round(sum(hours) / len(hours), 2) if hours else 0,
+            "attendance_percentage": att.attendance_rate(counts) or 0,
+        })
     return {
         "summary": {
-            "total_records": total_records,
-            "present_count": present_count,
-            "absent_count": absent_count,
-            "late_count": late_count,
-            "half_day_count": half_day_count,
-            "average_hours": average_hours,
-            "attendance_percentage": round((present_count / total_records) * 100, 2) if total_records > 0 else 0
+            "total_records": sum(overall[s] for s in (*att.ATTENDED, "absent")),
+            "present_count": overall["present"],
+            "absent_count": overall["absent"],
+            "late_count": overall["late"],
+            "half_day_count": overall["half_day"],
+            "on_leave_count": overall["on_leave"],
+            "average_hours": round(sum(all_hours) / len(all_hours), 2) if all_hours else 0,
+            "attendance_percentage": att.attendance_rate(overall) or 0,
         },
-        "employee_breakdown": list(employee_stats.values())
+        "employee_breakdown": breakdown,
     }
 
 
 @router.get("/leave")
-async def get_leave_report(
+def get_leave_report(
     start_date: date,
     end_date: date,
     department_id: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
-    """Generate leave report (admin only)."""
-    query = db.query(LeaveRequest).filter(
-        LeaveRequest.start_date >= start_date,
-        LeaveRequest.end_date <= end_date
+    """Leave requests that overlap the period (admin only)."""
+    check_range(start_date, end_date)
+    query = (
+        db.query(LeaveRequest)
+        .options(joinedload(LeaveRequest.employee), joinedload(LeaveRequest.leave_type))
+        .filter(LeaveRequest.start_date <= end_date, LeaveRequest.end_date >= start_date)
     )
-    
-    leave_requests = query.all()
-    
-    # Calculate statistics
-    total_requests = len(leave_requests)
-    approved_count = sum(1 for r in leave_requests if r.status == LeaveStatus.APPROVED)
-    rejected_count = sum(1 for r in leave_requests if r.status == LeaveStatus.REJECTED)
-    pending_count = sum(1 for r in leave_requests if r.status == LeaveStatus.PENDING)
-    cancelled_count = sum(1 for r in leave_requests if r.status == LeaveStatus.CANCELLED)
-    
-    total_leave_days = sum(r.total_days for r in leave_requests if r.status == LeaveStatus.APPROVED)
-    
-    # Leave type breakdown
-    leave_type_stats = {}
-    for request in leave_requests:
-        if request.leave_type_id not in leave_type_stats:
-            from app.models import LeaveType
-            leave_type = db.query(LeaveType).filter(LeaveType.id == request.leave_type_id).first()
-            leave_type_stats[request.leave_type_id] = {
-                "leave_type_name": leave_type.name if leave_type else "Unknown",
-                "total_requests": 0,
-                "approved_requests": 0,
-                "total_days": 0
-            }
-        
-        leave_type_stats[request.leave_type_id]["total_requests"] += 1
-        if request.status == LeaveStatus.APPROVED:
-            leave_type_stats[request.leave_type_id]["approved_requests"] += 1
-            leave_type_stats[request.leave_type_id]["total_days"] += request.total_days
-    
-    # Employee-wise breakdown
-    employee_stats = {}
-    for request in leave_requests:
-        if request.employee_id not in employee_stats:
-            employee = db.query(Employee).filter(Employee.id == request.employee_id).first()
-            employee_stats[request.employee_id] = {
-                "employee_id": request.employee_id,
-                "employee_name": f"{employee.first_name} {employee.last_name}" if employee else "Unknown",
-                "employee_code": employee.employee_code if employee else "Unknown",
-                "department": employee.department.name if employee and employee.department else "N/A",
-                "total_requests": 0,
-                "approved_requests": 0,
-                "rejected_requests": 0,
-                "pending_requests": 0,
-                "total_leave_days": 0
-            }
-        
-        employee_stats[request.employee_id]["total_requests"] += 1
-        if request.status == LeaveStatus.APPROVED:
-            employee_stats[request.employee_id]["approved_requests"] += 1
-            employee_stats[request.employee_id]["total_leave_days"] += request.total_days
-        elif request.status == LeaveStatus.REJECTED:
-            employee_stats[request.employee_id]["rejected_requests"] += 1
-        elif request.status == LeaveStatus.PENDING:
-            employee_stats[request.employee_id]["pending_requests"] += 1
-    
+    if department_id:
+        query = query.join(
+            Employee, Employee.id == LeaveRequest.employee_id
+        ).filter(Employee.department_id == department_id)
+    requests = query.order_by(LeaveRequest.start_date).all()
+
+    by_status = Counter(r.status for r in requests)
+    types: dict[int, dict] = {}
+    people: dict[int, dict] = {}
+    for r in requests:
+        approved = r.status == LeaveStatus.APPROVED
+        kind = types.setdefault(r.leave_type_id, {
+            "leave_type_name": r.leave_type.name, "total_requests": 0,
+            "approved_requests": 0, "total_days": 0,
+        })
+        person = people.setdefault(r.employee_id, {
+            **_name(r.employee), "total_requests": 0, "approved_requests": 0,
+            "rejected_requests": 0, "pending_requests": 0, "total_leave_days": 0,
+        })
+        kind["total_requests"] += 1
+        person["total_requests"] += 1
+        if approved:
+            kind["approved_requests"] += 1
+            kind["total_days"] += r.total_days
+            person["total_leave_days"] += r.total_days
+        if f"{r.status.value}_requests" in person:
+            person[f"{r.status.value}_requests"] += 1
     return {
         "summary": {
-            "total_requests": total_requests,
-            "approved_count": approved_count,
-            "rejected_count": rejected_count,
-            "pending_count": pending_count,
-            "cancelled_count": cancelled_count,
-            "total_leave_days": total_leave_days,
-            "approval_rate": round((approved_count / total_requests) * 100, 2) if total_requests > 0 else 0
+            "total_requests": len(requests),
+            "approved_count": by_status[LeaveStatus.APPROVED],
+            "rejected_count": by_status[LeaveStatus.REJECTED],
+            "pending_count": by_status[LeaveStatus.PENDING],
+            "cancelled_count": by_status[LeaveStatus.CANCELLED],
+            "total_leave_days": sum(t["total_days"] for t in types.values()),
+            "approval_rate": _percent(by_status[LeaveStatus.APPROVED], len(requests)),
         },
-        "leave_type_breakdown": list(leave_type_stats.values()),
-        "employee_breakdown": list(employee_stats.values())
+        "leave_type_breakdown": list(types.values()),
+        "employee_breakdown": list(people.values()),
+        "requests": [
+            {
+                **_name(r.employee), "leave_type": r.leave_type.name,
+                "start_date": r.start_date, "end_date": r.end_date, "total_days": r.total_days,
+                "status": r.status.value, "reason": r.reason,
+            }
+            for r in requests
+        ],
     }
 
 
 @router.get("/employees")
-async def get_employee_report(
+def get_employee_report(
     department_id: Optional[int] = None,
-    status_filter: Optional[str] = None,
+    status_filter: Optional[EmployeeStatus] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Generate employee report (admin only)."""
-    query = db.query(Employee).filter(Employee.is_active == True)
-    
+    query = db.query(Employee).filter(Employee.is_active.is_(True))
     if department_id:
         query = query.filter(Employee.department_id == department_id)
-    
     if status_filter:
         query = query.filter(Employee.status == status_filter)
-    
-    employees = query.all()
-    
-    # Calculate statistics
-    total_employees = len(employees)
-    active_employees = sum(1 for e in employees if e.status == "active")
-    inactive_employees = sum(1 for e in employees if e.status == "inactive")
-    on_leave_employees = sum(1 for e in employees if e.status == "on_leave")
-    
-    # Department breakdown
-    department_stats = {}
-    for employee in employees:
-        dept_id = employee.department_id or 0
-        if dept_id not in department_stats:
-            dept_name = employee.department.name if employee.department else "Unassigned"
-            department_stats[dept_id] = {
-                "department_id": dept_id,
-                "department_name": dept_name,
-                "total_employees": 0,
-                "active_employees": 0,
-                "inactive_employees": 0,
-                "on_leave_employees": 0
-            }
-        
-        department_stats[dept_id]["total_employees"] += 1
-        if employee.status == "active":
-            department_stats[dept_id]["active_employees"] += 1
-        elif employee.status == "inactive":
-            department_stats[dept_id]["inactive_employees"] += 1
-        elif employee.status == "on_leave":
-            department_stats[dept_id]["on_leave_employees"] += 1
-    
-    # Role breakdown
-    role_stats = {}
-    for employee in employees:
-        role_id = employee.role_id or 0
-        if role_id not in role_stats:
-            role_name = employee.role.name if employee.role else "Unassigned"
-            role_stats[role_id] = {
-                "role_id": role_id,
-                "role_name": role_name,
-                "count": 0
-            }
-        
-        role_stats[role_id]["count"] += 1
-    
+    employees = query.order_by(Employee.first_name, Employee.last_name).all()
+
+    def status_counts(people):
+        counts = Counter(e.status for e in people)
+        return {
+            "total_employees": len(people),
+            "active_employees": counts[EmployeeStatus.ACTIVE],
+            "inactive_employees": counts[EmployeeStatus.INACTIVE],
+            "on_leave_employees": counts[EmployeeStatus.ON_LEAVE],
+        }
+
+    departments: dict[int, list] = {}
+    roles: dict[int, list] = {}
+    for e in employees:
+        departments.setdefault(e.department_id or 0, []).append(e)
+        roles.setdefault(e.role_id or 0, []).append(e)
     return {
-        "summary": {
-            "total_employees": total_employees,
-            "active_employees": active_employees,
-            "inactive_employees": inactive_employees,
-            "on_leave_employees": on_leave_employees
-        },
-        "department_breakdown": list(department_stats.values()),
-        "role_breakdown": list(role_stats.values()),
+        "summary": status_counts(employees),
+        "department_breakdown": [
+            {
+                "department_id": ident,
+                "department_name": people[0].department.name if people[0].department else "Unassigned",
+                **status_counts(people),
+            }
+            for ident, people in departments.items()
+        ],
+        "role_breakdown": [
+            {
+                "role_id": ident,
+                "role_name": people[0].role.name if people[0].role else "Unassigned",
+                "count": len(people),
+            }
+            for ident, people in roles.items()
+        ],
         "employee_list": [
             {
                 "id": e.id,
@@ -253,72 +303,176 @@ async def get_employee_report(
                 "department": e.department.name if e.department else "N/A",
                 "designation": e.designation or "N/A",
                 "status": e.status.value,
-                "join_date": e.join_date.isoformat() if e.join_date else None
+                "join_date": e.join_date.isoformat() if e.join_date else None,
             }
             for e in employees
-        ]
+        ],
     }
 
 
 @router.get("/payroll")
-async def get_payroll_report(
+def get_payroll_report(
     month: int,
     year: int,
     department_id: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Generate payroll report (admin only)."""
-    query = db.query(Payroll).filter(
-        Payroll.month == month,
-        Payroll.year == year
+    query = (
+        db.query(Payroll)
+        .join(Employee, Employee.id == Payroll.employee_id)
+        .options(joinedload(Payroll.employee))
+        .filter(Payroll.month == month, Payroll.year == year)
     )
-    
-    payroll_records = query.all()
-    
-    # Calculate statistics
-    total_records = len(payroll_records)
-    total_basic_salary = sum(p.basic_salary for p in payroll_records)
-    total_net_salary = sum(p.net_salary for p in payroll_records)
-    total_deductions = sum(p.total_deductions for p in payroll_records)
-    
-    average_net_salary = round(total_net_salary / total_records, 2) if total_records > 0 else 0
-    
-    # Status breakdown
-    processed_count = sum(1 for p in payroll_records if p.status == "processed")
-    pending_count = sum(1 for p in payroll_records if p.status == "pending")
-    failed_count = sum(1 for p in payroll_records if p.status == "failed")
-    
-    # Employee-wise breakdown
-    employee_payroll = []
-    for payroll in payroll_records:
-        employee = db.query(Employee).filter(Employee.id == payroll.employee_id).first()
-        employee_payroll.append({
-            "employee_id": payroll.employee_id,
-            "employee_name": f"{employee.first_name} {employee.last_name}" if employee else "Unknown",
-            "employee_code": employee.employee_code if employee else "Unknown",
-            "department": employee.department.name if employee and employee.department else "N/A",
-            "basic_salary": payroll.basic_salary,
-            "total_earnings": payroll.total_earnings,
-            "total_deductions": payroll.total_deductions,
-            "net_salary": payroll.net_salary,
-            "status": payroll.status.value,
-            "days_present": payroll.days_present,
-            "days_absent": payroll.days_absent
-        })
-    
+    if department_id:
+        query = query.filter(Employee.department_id == department_id)
+    rows = query.order_by(Employee.first_name).all()
+    states = Counter(p.status for p in rows)
+    net = sum(p.net_salary for p in rows)
     return {
         "summary": {
             "month": month,
             "year": year,
-            "total_records": total_records,
-            "total_basic_salary": total_basic_salary,
-            "total_net_salary": total_net_salary,
-            "total_deductions": total_deductions,
-            "average_net_salary": average_net_salary,
-            "processed_count": processed_count,
-            "pending_count": pending_count,
-            "failed_count": failed_count
+            "total_records": len(rows),
+            "total_basic_salary": round(sum(p.basic_salary for p in rows), 2),
+            "total_net_salary": round(net, 2),
+            "total_deductions": round(sum(p.total_deductions or 0 for p in rows), 2),
+            "average_net_salary": round(net / len(rows), 2) if rows else 0,
+            "processed_count": states[PaymentStatus.PROCESSED],
+            "pending_count": states[PaymentStatus.PENDING],
+            "failed_count": states[PaymentStatus.FAILED],
         },
-        "employee_breakdown": employee_payroll
+        "employee_breakdown": [
+            {
+                **_name(p.employee),
+                "basic_salary": p.basic_salary,
+                "total_earnings": p.total_earnings,
+                "total_deductions": p.total_deductions,
+                "net_salary": p.net_salary,
+                "status": p.status.value,
+                "days_present": p.days_present,
+                "days_absent": p.days_absent,
+            }
+            for p in rows
+        ],
+    }
+
+
+# ---- Saved reports ----
+class SavedReportCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    kind: Literal["Workforce", "Attendance", "Payroll", "Leave", "Projects"]
+    month: int = Field(..., ge=1, le=12)
+    year: int = Field(..., ge=2000, le=2100)
+
+
+class SavedReportResponse(SavedReportCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    kind: str
+    created_at: datetime
+
+
+@router.get("/saved", response_model=List[SavedReportResponse])
+def get_saved_reports(
+    db: Session = Depends(get_db), current_user: dict = Depends(get_current_admin)
+):
+    """Reports HR has generated, newest first (admin only)."""
+    query = db.query(SavedReport).filter(SavedReport.is_active.is_(True))
+    return query.order_by(SavedReport.id.desc()).limit(200).all()
+
+
+@router.post("/saved", response_model=SavedReportResponse, status_code=status.HTTP_201_CREATED)
+def create_saved_report(
+    data: SavedReportCreate,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Save a report definition (admin only)."""
+    if (data.year, data.month) > (date.today().year, date.today().month):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Reports cannot cover a future month"
+        )
+    report = SavedReport(**data.model_dump(), created_by=current_user["id"])
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return report
+
+
+@router.delete("/saved/{report_id}")
+def delete_saved_report(
+    report_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Delete a saved report (admin only)."""
+    db.delete(get_or_404(db, SavedReport, report_id, "Report"))
+    db.commit()
+    return {"message": "Report deleted successfully"}
+
+
+@router.get("/saved/{report_id}/table")
+def get_saved_report_table(
+    report_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Column headers and rows of a saved report, built from current data (admin only)."""
+    report = get_or_404(db, SavedReport, report_id, "Report")
+    start, end = month_range(report.year, report.month)
+    if report.kind == "Attendance":
+        end = min(end, date.today())
+        data = get_attendance_report(start, end, None, db, current_user)["employee_breakdown"]
+        columns = [
+            ("Code", "employee_code"), ("Employee", "employee_name"), ("Department", "department"),
+            ("Present", "present_days"), ("Late", "late_days"), ("Absent", "absent_days"),
+            ("On Leave", "on_leave_days"), ("Total Hours", "total_hours"),
+            ("Attendance %", "attendance_percentage"),
+        ]
+    elif report.kind == "Payroll":
+        data = get_payroll_report(report.month, report.year, None, db, current_user)["employee_breakdown"]
+        columns = [
+            ("Code", "employee_code"), ("Employee", "employee_name"), ("Department", "department"),
+            ("Gross", "total_earnings"), ("Deductions", "total_deductions"),
+            ("Net Salary", "net_salary"), ("Status", "status"),
+        ]
+    elif report.kind == "Leave":
+        data = get_leave_report(start, end, None, db, current_user)["requests"]
+        columns = [
+            ("Code", "employee_code"), ("Employee", "employee_name"), ("Leave Type", "leave_type"),
+            ("From", "start_date"), ("To", "end_date"), ("Days", "total_days"),
+            ("Status", "status"), ("Reason", "reason"),
+        ]
+    elif report.kind == "Projects":
+        data = [
+            {
+                "name": p.name, "status": p.status, "progress": p.progress, "deadline": p.end_date or "",
+                "team": "; ".join(
+                    f"{m.employee.first_name} {m.employee.last_name}"
+                    for m in p.employee_projects if m.employee.is_active
+                ),
+            }
+            for p in db.query(Project).filter(Project.is_active.is_(True)).order_by(Project.id)
+        ]
+        columns = [
+            ("Project", "name"), ("Status", "status"), ("Progress %", "progress"),
+            ("Deadline", "deadline"), ("Team", "team"),
+        ]
+    else:
+        data = [
+            e for e in get_employee_report(None, None, db, current_user)["employee_list"]
+            if e["join_date"] and e["join_date"] <= end.isoformat()
+        ]
+        columns = [
+            ("Code", "employee_code"), ("Employee", "name"), ("Designation", "designation"),
+            ("Department", "department"), ("Status", "status"), ("Email", "email"),
+            ("Joined", "join_date"),
+        ]
+    return {
+        "name": report.name,
+        "headers": [label for label, _ in columns],
+        "rows": [[row[key] for _, key in columns] for row in data],
     }

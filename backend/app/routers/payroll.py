@@ -1,439 +1,382 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import FileResponse
-from sqlalchemy.orm import Session
+from datetime import datetime
+from pathlib import Path
 from typing import List, Optional
-from datetime import datetime, date
-from app.database.database import get_db
-from app.core.dependencies import get_current_user, get_current_admin
-from app.schemas.payroll import (
-    SalaryDetailCreate, SalaryDetailUpdate, SalaryDetailResponse,
-    PayrollCreate, PayrollUpdate, PayrollResponse,
-    PayslipResponse
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session, joinedload
+
+from app.core.config import settings
+from app.core.dependencies import (
+    apply_changes, get_current_admin, get_current_employee, get_current_user, get_or_404,
 )
-from app.models import SalaryDetail, Payroll, Payslip, Employee, User
-from reportlab.lib.pagesizes import letter
-from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-import os
+from app.database.database import get_db
+from app.models import Employee, PaymentStatus, Payroll, Payslip, SalaryDetail
+from app.schemas.payroll import (
+    PayrollCreate, PayrollResponse, PayrollRunRequest, PayrollRunResult, PayrollRunStatus,
+    PayrollRunSummary, PayrollUpdate, PayslipResponse, SalaryDetailCreate, SalaryDetailResponse,
+    SalaryDetailUpdate,
+)
+from app.services import payroll as svc
+from app.services.attendance import active_employees
 
 router = APIRouter()
 
 
-# Salary Detail endpoints (admin only)
+def _bad_request(detail: str):
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
+# ---- Salary details ----
+def _latest_salary(db: Session, employee_id: int) -> SalaryDetail:
+    salary = (
+        db.query(SalaryDetail)
+        .filter(SalaryDetail.employee_id == employee_id)
+        .order_by(SalaryDetail.effective_date.desc(), SalaryDetail.id.desc())
+        .first()
+    )
+    if salary is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Salary details not found"
+        )
+    return salary
+
+
 @router.post("/salary-details", response_model=SalaryDetailResponse)
-async def create_salary_detail(
+def create_salary_detail(
     salary_detail: SalaryDetailCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Create salary details for an employee (admin only)."""
-    employee = db.query(Employee).filter(Employee.id == salary_detail.employee_id).first()
-    if not employee:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Employee not found"
-        )
-    
-    new_salary_detail = SalaryDetail(**salary_detail.model_dump())
+    get_or_404(db, Employee, salary_detail.employee_id, "Employee")
+    values = salary_detail.model_dump()
+    svc.totals(values)
+    new_salary_detail = SalaryDetail(**values)
     db.add(new_salary_detail)
     db.commit()
     db.refresh(new_salary_detail)
-    
     return new_salary_detail
 
 
+@router.get("/salary-details/me", response_model=SalaryDetailResponse)
+def get_my_salary_detail(
+    db: Session = Depends(get_db), employee: Employee = Depends(get_current_employee)
+):
+    """Get your own salary structure."""
+    return _latest_salary(db, employee.id)
+
+
 @router.get("/salary-details/{employee_id}", response_model=SalaryDetailResponse)
-async def get_salary_detail(
+def get_salary_detail(
     employee_id: int,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Get salary details for an employee (admin only)."""
-    salary_detail = db.query(SalaryDetail).filter(
-        SalaryDetail.employee_id == employee_id
-    ).order_by(SalaryDetail.effective_date.desc()).first()
-    
-    if not salary_detail:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Salary details not found"
-        )
-    
-    return salary_detail
+    return _latest_salary(db, employee_id)
 
 
 @router.put("/salary-details/{employee_id}", response_model=SalaryDetailResponse)
-async def update_salary_detail(
+def update_salary_detail(
     employee_id: int,
     salary_update: SalaryDetailUpdate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Update salary details for an employee (admin only)."""
-    salary_detail = db.query(SalaryDetail).filter(
-        SalaryDetail.employee_id == employee_id
-    ).order_by(SalaryDetail.effective_date.desc()).first()
-    
-    if not salary_detail:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Salary details not found"
-        )
-    
-    for field, value in salary_update.model_dump(exclude_unset=True).items():
-        setattr(salary_detail, field, value)
-    
+    salary = _latest_salary(db, employee_id)
+    changes = {k: v for k, v in salary_update.model_dump(exclude_unset=True).items() if v is not None}
+    apply_changes(salary, changes)
+    svc.totals({k: getattr(salary, k) for k, _ in svc.EARNINGS + svc.DEDUCTIONS})
     db.commit()
-    db.refresh(salary_detail)
-    
-    return salary_detail
+    db.refresh(salary)
+    return salary
 
 
-# Payroll endpoints
+# ---- Monthly runs ----
+def _payroll_response(payroll: Payroll) -> PayrollResponse:
+    item = PayrollResponse.model_validate(payroll)
+    item.employee_name = f"{payroll.employee.first_name} {payroll.employee.last_name}"
+    item.employee_code = payroll.employee.employee_code
+    return item
+
+
+@router.get("/runs", response_model=List[PayrollRunSummary])
+def get_payroll_runs(
+    db: Session = Depends(get_db), current_user: dict = Depends(get_current_admin)
+):
+    """Payroll totals per month, newest first (admin only)."""
+    groups: dict[tuple, list[Payroll]] = {}
+    for payroll in db.query(Payroll):
+        groups.setdefault((payroll.year, payroll.month), []).append(payroll)
+    out = []
+    for (year, month), rows in sorted(groups.items(), reverse=True):
+        states = {r.status for r in rows}
+        if PaymentStatus.FAILED in states:
+            state = PaymentStatus.FAILED
+        elif PaymentStatus.PENDING in states:
+            state = PaymentStatus.PENDING
+        else:
+            state = PaymentStatus.PROCESSED
+        out.append(PayrollRunSummary(
+            month=month, year=year, headcount=len(rows), status=state,
+            gross=round(sum(r.total_earnings for r in rows), 2),
+            deductions=round(sum(r.total_deductions or 0 for r in rows), 2),
+            net=round(sum(r.net_salary for r in rows), 2),
+        ))
+    return out
+
+
+def _run_candidates(db: Session, month: int, year: int):
+    """(new payrolls, number already processed, names without a salary structure)."""
+    done = {
+        employee_id for (employee_id,) in
+        db.query(Payroll.employee_id).filter(Payroll.month == month, Payroll.year == year)
+    }
+    created, missing = [], []
+    for employee in active_employees(db):
+        if employee.id in done or (employee.join_date.year, employee.join_date.month) > (year, month):
+            continue
+        payroll = svc.build_payroll(db, employee, month, year)
+        if payroll is None:
+            missing.append(f"{employee.first_name} {employee.last_name}")
+        else:
+            created.append(payroll)
+    return created, len(done), missing
+
+
+@router.get("/runs/preview", response_model=PayrollRunSummary)
+def preview_payroll_run(
+    month: int,
+    year: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Totals a run would create, without saving anything (admin only)."""
+    period = PayrollRunRequest(month=month, year=year)
+    rows, _, _ = _run_candidates(db, period.month, period.year)
+    return PayrollRunSummary(
+        month=month, year=year, headcount=len(rows), status=PaymentStatus.PENDING,
+        gross=round(sum(r.total_earnings for r in rows), 2),
+        deductions=round(sum(r.total_deductions for r in rows), 2),
+        net=round(sum(r.net_salary for r in rows), 2),
+    )
+
+
+@router.post("/runs", response_model=PayrollRunResult)
+def run_payroll(
+    data: PayrollRunRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Create pending payroll for everyone who has none yet for the month (admin only)."""
+    today = datetime.now()
+    if (data.year, data.month) > (today.year, today.month):
+        _bad_request("Payroll cannot be processed for a future month")
+    # Serialise runs: two at once would both see "no payroll yet" and pay everyone twice.
+    db.query(Employee.id).order_by(Employee.id).with_for_update().all()
+    rows, done, missing = _run_candidates(db, data.month, data.year)
+    db.add_all(rows)
+    db.commit()
+    return PayrollRunResult(
+        month=data.month, year=data.year, created=len(rows),
+        already_processed=done, missing_salary=missing,
+    )
+
+
+@router.put("/runs/status")
+def set_run_status(
+    data: PayrollRunStatus,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Set the payment status of a whole month (admin only)."""
+    rows = db.query(Payroll).filter(Payroll.month == data.month, Payroll.year == data.year).all()
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payroll run not found")
+    for row in rows:
+        _set_status(row, data.status)
+    db.commit()
+    return {"message": "Payroll status updated", "updated": len(rows)}
+
+
+def _set_status(payroll: Payroll, new_status: PaymentStatus) -> None:
+    if payroll.status != new_status:
+        payroll.status = new_status
+        payroll.processed_date = (
+            datetime.utcnow() if new_status == PaymentStatus.PROCESSED else None
+        )
+
+
+# ---- Individual records ----
 @router.post("/", response_model=PayrollResponse)
-async def create_payroll(
+def create_payroll(
     payroll: PayrollCreate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
-    """Create payroll record (admin only)."""
-    employee = db.query(Employee).filter(Employee.id == payroll.employee_id).first()
-    if not employee:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Employee not found"
-        )
-    
-    # Check if payroll already exists for this employee, month, year
-    existing = db.query(Payroll).filter(
-        Payroll.employee_id == payroll.employee_id,
-        Payroll.month == payroll.month,
-        Payroll.year == payroll.year
-    ).first()
-    
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Payroll already exists for this employee, month, and year"
-        )
-    
-    new_payroll = Payroll(**payroll.model_dump())
+    """Create payroll record; totals are calculated from the components (admin only)."""
+    get_or_404(db, Employee, payroll.employee_id, "Employee")
+    if db.query(Payroll).filter_by(
+        employee_id=payroll.employee_id, month=payroll.month, year=payroll.year
+    ).first():
+        _bad_request("Payroll already exists for this employee, month, and year")
+    values = payroll.model_dump()
+    new_payroll = Payroll(**values, **svc.totals(values))
+    if new_payroll.status == PaymentStatus.PROCESSED:
+        new_payroll.processed_date = datetime.utcnow()
     db.add(new_payroll)
     db.commit()
     db.refresh(new_payroll)
-    
-    return new_payroll
+    return _payroll_response(new_payroll)
+
+
+@router.get("/", response_model=List[PayrollResponse])
+def get_all_payroll(
+    month: Optional[int] = None,
+    year: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Payroll records of all employees (admin only)."""
+    query = db.query(Payroll).options(joinedload(Payroll.employee))
+    if month:
+        query = query.filter(Payroll.month == month)
+    if year:
+        query = query.filter(Payroll.year == year)
+    rows = query.order_by(Payroll.year.desc(), Payroll.month.desc(), Payroll.employee_id)
+    return [_payroll_response(p) for p in rows.limit(1000)]
+
+
+def _employee_payroll(db: Session, employee_id: int, year: Optional[int]):
+    query = db.query(Payroll).filter(Payroll.employee_id == employee_id)
+    if year:
+        query = query.filter(Payroll.year == year)
+    rows = query.order_by(Payroll.year.desc(), Payroll.month.desc()).limit(120)
+    return [_payroll_response(p) for p in rows]
 
 
 @router.get("/me", response_model=List[PayrollResponse])
-async def get_my_payroll(
+def get_my_payroll(
     year: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    employee: Employee = Depends(get_current_employee),
 ):
     """Get current employee's payroll history."""
-    # Get user from user_id
-    user = db.query(User).filter(User.user_id == current_user["user_id"]).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found"
-        )
-    
-    # Get employee from user
-    employee = db.query(Employee).filter(Employee.user_id == user.id).first()
-    if not employee:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Employee profile not found"
-        )
-    
-    query = db.query(Payroll).filter(Payroll.employee_id == employee.id)
-    
-    if year:
-        query = query.filter(Payroll.year == year)
-    
-    payroll_records = query.order_by(Payroll.year.desc(), Payroll.month.desc()).limit(24).all()
-    return payroll_records
+    return _employee_payroll(db, employee.id, year)
 
 
 @router.get("/{employee_id}", response_model=List[PayrollResponse])
-async def get_employee_payroll(
+def get_employee_payroll(
     employee_id: int,
     year: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Get payroll history for a specific employee (admin only)."""
-    employee = db.query(Employee).filter(Employee.id == employee_id).first()
-    if not employee:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Employee not found"
-        )
-    
-    query = db.query(Payroll).filter(Payroll.employee_id == employee_id)
-    
-    if year:
-        query = query.filter(Payroll.year == year)
-    
-    payroll_records = query.order_by(Payroll.year.desc(), Payroll.month.desc()).limit(24).all()
-    return payroll_records
+    get_or_404(db, Employee, employee_id, "Employee")
+    return _employee_payroll(db, employee_id, year)
 
 
 @router.put("/{payroll_id}", response_model=PayrollResponse)
-async def update_payroll(
+def update_payroll(
     payroll_id: int,
     payroll_update: PayrollUpdate,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_admin),
 ):
     """Update payroll record (admin only)."""
-    payroll = db.query(Payroll).filter(Payroll.id == payroll_id).first()
-    if not payroll:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Payroll record not found"
-        )
-    
-    for field, value in payroll_update.model_dump(exclude_unset=True).items():
-        setattr(payroll, field, value)
-    
+    payroll = get_or_404(db, Payroll, payroll_id, "Payroll record")
+    if payroll_update.status is not None:
+        _set_status(payroll, payroll_update.status)
+    if payroll_update.processed_date is not None:
+        payroll.processed_date = payroll_update.processed_date
     db.commit()
     db.refresh(payroll)
-    
-    return payroll
+    return _payroll_response(payroll)
 
 
-# Payslip endpoints
-@router.post("/payslips/{payroll_id}", response_model=PayslipResponse)
-async def generate_payslip(
+# ---- Payslips ----
+@router.get("/{payroll_id}/payslip.pdf")
+def payroll_payslip(
     payroll_id: int,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_admin)
+    current_user: dict = Depends(get_current_user),
 ):
-    """Generate payslip PDF (admin only)."""
-    payroll = db.query(Payroll).filter(Payroll.id == payroll_id).first()
-    if not payroll:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Payroll record not found"
-        )
-    
-    employee = db.query(Employee).filter(Employee.id == payroll.employee_id).first()
-    if not employee:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Employee not found"
-        )
-    
-    # Generate PDF
-    filename = f"payslip_{employee.employee_code}_{payroll.month}_{payroll.year}.pdf"
-    filepath = os.path.join("payslips", filename)
-    
-    # Create payslips directory if it doesn't exist
-    os.makedirs("payslips", exist_ok=True)
-    
-    # Create PDF
-    doc = SimpleDocTemplate(filepath, pagesize=letter)
-    styles = getSampleStyleSheet()
-    story = []
-    
-    # Title
-    title = Paragraph(f"Payslip - {employee.first_name} {employee.last_name}", styles['Title'])
-    story.append(title)
-    story.append(Spacer(1, 12))
-    
-    # Employee details
-    employee_data = [
-        ["Employee Code:", employee.employee_code],
-        ["Employee Name:", f"{employee.first_name} {employee.last_name}"],
-        ["Department:", employee.department.name if employee.department else "N/A"],
-        ["Designation:", employee.designation or "N/A"],
-        ["Period:", f"{payroll.month}/{payroll.year}"]
-    ]
-    
-    employee_table = Table(employee_data, colWidths=[150, 300])
-    employee_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (1, 0), colors.grey),
-        ('TEXTCOLOR', (0, 0), (1, 0), colors.whitesmoke),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, 0), 12),
-        ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-        ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-        ('GRID', (0, 0), (-1, -1), 1, colors.black)
-    ]))
-    
-    story.append(employee_table)
-    story.append(Spacer(1, 24))
-    
-    # Earnings
-    earnings_title = Paragraph("Earnings", styles['Heading2'])
-    story.append(earnings_title)
-    
-    earnings_data = [
-        ["Description", "Amount"],
-        ["Basic Salary", f"${payroll.basic_salary:,.2f}"],
-        ["HRA", f"${payroll.hra:,.2f}"],
-        ["DA", f"${payroll.da:,.2f}"],
-        ["Transport Allowance", f"${payroll.transport_allowance:,.2f}"],
-        ["Medical Allowance", f"${payroll.medical_allowance:,.2f}"],
-        ["Other Allowances", f"${payroll.other_allowances:,.2f}"],
-        ["Total Earnings", f"${payroll.total_earnings:,.2f}"]
-    ]
-    
-    earnings_table = Table(earnings_data, colWidths=[200, 150])
-    earnings_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (1, 0), colors.grey),
-        ('TEXTCOLOR', (0, 0), (1, 0), colors.whitesmoke),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, 0), 12),
-        ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-        ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-        ('GRID', (0, 0), (-1, -1), 1, colors.black),
-        ('FONTNAME', (0, -1), (1, -1), 'Helvetica-Bold'),
-    ]))
-    
-    story.append(earnings_table)
-    story.append(Spacer(1, 24))
-    
-    # Deductions
-    deductions_title = Paragraph("Deductions", styles['Heading2'])
-    story.append(deductions_title)
-    
-    deductions_data = [
-        ["Description", "Amount"],
-        ["PF Deduction", f"${payroll.pf_deduction:,.2f}"],
-        ["Tax Deduction", f"${payroll.tax_deduction:,.2f}"],
-        ["Other Deductions", f"${payroll.other_deductions:,.2f}"],
-        ["Total Deductions", f"${payroll.total_deductions:,.2f}"]
-    ]
-    
-    deductions_table = Table(deductions_data, colWidths=[200, 150])
-    deductions_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (1, 0), colors.grey),
-        ('TEXTCOLOR', (0, 0), (1, 0), colors.whitesmoke),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, 0), 12),
-        ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-        ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
-        ('GRID', (0, 0), (-1, -1), 1, colors.black),
-        ('FONTNAME', (0, -1), (1, -1), 'Helvetica-Bold'),
-    ]))
-    
-    story.append(deductions_table)
-    story.append(Spacer(1, 24))
-    
-    # Net Salary
-    net_salary_title = Paragraph("Net Salary", styles['Heading2'])
-    story.append(net_salary_title)
-    
-    net_salary_data = [
-        ["Net Salary", f"${payroll.net_salary:,.2f}"]
-    ]
-    
-    net_salary_table = Table(net_salary_data, colWidths=[200, 150])
-    net_salary_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (1, 0), colors.green),
-        ('TEXTCOLOR', (0, 0), (1, 0), colors.whitesmoke),
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('FONTNAME', (0, 0), (-1, -1), 'Helvetica-Bold'),
-        ('FONTSIZE', (0, 0), (-1, -1), 14),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
-        ('GRID', (0, 0), (-1, -1), 1, colors.black),
-    ]))
-    
-    story.append(net_salary_table)
-    
-    # Build PDF
-    doc.build(story)
-    
-    # Create payslip record
-    new_payslip = Payslip(
-        payroll_id=payroll_id,
-        employee_id=employee.id,
-        month=payroll.month,
-        year=payroll.year,
-        file_path=filepath,
-        generated_date=datetime.utcnow()
+    """Payslip PDF: HR may open any, employees only their own once it is paid."""
+    payroll = get_or_404(db, Payroll, payroll_id, "Payroll record")
+    if current_user["role"] != "admin":
+        if payroll.employee.user_id != current_user["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to access this payslip",
+            )
+        if payroll.status != PaymentStatus.PROCESSED:
+            _bad_request("The payslip is available once the salary has been paid")
+    name = svc.payslip_filename(payroll.employee, payroll)
+    return Response(
+        svc.payslip_pdf(payroll.employee, payroll),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
     )
-    
-    db.add(new_payslip)
+
+
+@router.post("/payslips/{payroll_id}", response_model=PayslipResponse)
+def generate_payslip(
+    payroll_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_admin),
+):
+    """Generate payslip PDF; generating again replaces the previous file (admin only)."""
+    payroll = get_or_404(db, Payroll, payroll_id, "Payroll record")
+    settings.PAYSLIP_DIR.mkdir(parents=True, exist_ok=True)
+    path = settings.PAYSLIP_DIR / svc.payslip_filename(payroll.employee, payroll)
+    path.write_bytes(svc.payslip_pdf(payroll.employee, payroll))
+
+    payslip = db.query(Payslip).filter(Payslip.payroll_id == payroll_id).first()
+    if payslip is None:
+        payslip = Payslip(
+            payroll_id=payroll_id, employee_id=payroll.employee_id,
+            month=payroll.month, year=payroll.year,
+        )
+        db.add(payslip)
+    payslip.file_path = path.name
+    payslip.generated_date = datetime.utcnow()
     db.commit()
-    db.refresh(new_payslip)
-    
-    return new_payslip
+    db.refresh(payslip)
+    return payslip
 
 
 @router.get("/payslips/{payslip_id}/download")
-async def download_payslip(
+def download_payslip(
     payslip_id: int,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_current_user),
 ):
-    """Download payslip PDF."""
-    payslip = db.query(Payslip).filter(Payslip.id == payslip_id).first()
-    if not payslip:
+    """Download a generated payslip PDF."""
+    payslip = get_or_404(db, Payslip, payslip_id, "Payslip")
+    if current_user["role"] != "admin" and payslip.employee.user_id != current_user["id"]:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Payslip not found"
+            status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to access this payslip"
         )
-    
-    # Check if user has access to this payslip
-    user = db.query(User).filter(User.user_id == current_user["user_id"]).first()
-    employee = db.query(Employee).filter(Employee.user_id == user.id).first()
-    
-    # Admin can access any payslip, employee can only access their own
-    if current_user["role"] != "admin" and (not employee or employee.id != payslip.employee_id):
+    # Older rows stored "payslips/<name>"; only the name matters.
+    path = settings.PAYSLIP_DIR / Path(payslip.file_path or "").name
+    if not payslip.file_path or not path.is_file():
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to access this payslip"
+            status_code=status.HTTP_404_NOT_FOUND, detail="Payslip file not found"
         )
-    
-    if not payslip.file_path or not os.path.exists(payslip.file_path):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Payslip file not found"
-        )
-    
-    return FileResponse(
-        payslip.file_path,
-        media_type="application/pdf",
-        filename=os.path.basename(payslip.file_path)
-    )
+    return FileResponse(path, media_type="application/pdf", filename=path.name)
 
 
 @router.get("/payslips/me", response_model=List[PayslipResponse])
-async def get_my_payslips(
+def get_my_payslips(
     year: Optional[int] = None,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    employee: Employee = Depends(get_current_employee),
 ):
     """Get current employee's payslips."""
-    # Get user from user_id
-    user = db.query(User).filter(User.user_id == current_user["user_id"]).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found"
-        )
-    
-    # Get employee from user
-    employee = db.query(Employee).filter(Employee.user_id == user.id).first()
-    if not employee:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Employee profile not found"
-        )
-    
     query = db.query(Payslip).filter(Payslip.employee_id == employee.id)
-    
     if year:
         query = query.filter(Payslip.year == year)
-    
-    payslips = query.order_by(Payslip.year.desc(), Payslip.month.desc()).limit(24).all()
-    return payslips
+    return query.order_by(Payslip.year.desc(), Payslip.month.desc()).limit(120).all()

@@ -1,6 +1,7 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, Boolean
-from sqlalchemy.ext.declarative import declarative_base
+
+from sqlalchemy import Boolean, Column, DateTime, Integer
+from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
 
@@ -14,6 +15,6 @@ class TimestampMixin:
 class BaseModel(Base):
     """Base model with common fields."""
     __abstract__ = True
-    
+
     id = Column(Integer, primary_key=True, index=True)
     is_active = Column(Boolean, default=True, nullable=False)

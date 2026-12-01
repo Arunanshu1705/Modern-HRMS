@@ -1,60 +1,64 @@
 from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from typing import Optional
-from app.core.security import decode_access_token
-from app.database.database import get_db
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-security = HTTPBearer()
+from app.core.security import decode_access_token
+from app.database.database import get_db
+from app.models import Employee, User
+
+security = HTTPBearer(auto_error=False)
 
 
-async def get_current_user(
+def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ) -> dict:
-    """Get the current authenticated user from JWT token."""
-    token = credentials.credentials
-    payload = decode_access_token(token)
-    
-    if payload is None:
+    """Authenticated user. Role and active flag are read from the database on every request,
+    so deactivating or demoting someone takes effect before their token expires."""
+    payload = decode_access_token(credentials.credentials) if credentials else None
+    user = None
+    if payload and payload.get("sub"):
+        user = db.query(User).filter(User.user_id == payload["sub"]).first()
+    if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid authentication credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    
-    user_id: Optional[str] = payload.get("sub")
-    role: Optional[str] = payload.get("role")
-    
-    if user_id is None or role is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    
-    return {"user_id": user_id, "role": role}
+    return {"id": user.id, "user_id": user.user_id, "role": user.role.value}
 
 
-async def get_current_admin(
-    current_user: dict = Depends(get_current_user)
-) -> dict:
-    """Get the current authenticated user, ensuring they are an admin."""
+def get_current_admin(current_user: dict = Depends(get_current_user)) -> dict:
+    """Authenticated user, required to be an admin."""
     if current_user["role"] != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to perform this action"
+            detail="Not authorized to perform this action",
         )
     return current_user
 
 
-async def get_current_employee(
-    current_user: dict = Depends(get_current_user)
-) -> dict:
-    """Get the current authenticated user, ensuring they are an employee."""
-    if current_user["role"] not in ["employee", "admin"]:
+def get_current_employee(
+    current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)
+) -> Employee:
+    """Employee record that belongs to the authenticated user."""
+    employee = db.query(Employee).filter(Employee.user_id == current_user["id"]).first()
+    if employee is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to perform this action"
+            status_code=status.HTTP_404_NOT_FOUND, detail="Employee profile not found"
         )
-    return current_user
+    return employee
+
+
+def get_or_404(db: Session, model, ident: int, label: str):
+    """Fetch by primary key or raise a 404."""
+    obj = db.get(model, ident)
+    if obj is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"{label} not found")
+    return obj
+
+
+def apply_changes(obj, changes: dict) -> None:
+    """Copy the given fields onto a model instance."""
+    for field, value in changes.items():
+        setattr(obj, field, value)

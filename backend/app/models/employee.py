@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, DateTime, Date, Text, Enum
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, Date, Float, Text, Enum
 from sqlalchemy.orm import relationship
 from app.database.base import BaseModel, TimestampMixin
 import enum
@@ -31,6 +31,9 @@ class Employee(BaseModel, TimestampMixin):
     country = Column(String(100), default="USA")
     # Authentication
     user_id = Column(Integer, ForeignKey("users.id"), unique=True)
+    # CV
+    summary = Column(Text)
+    prior_experience_years = Column(Float, default=0.0)  # before joining; used for staffing
     # Relationships
     user = relationship("User", back_populates="employee")
     department = relationship("Department", back_populates="employees")
@@ -48,6 +51,3 @@ class Employee(BaseModel, TimestampMixin):
     employee_projects = relationship("EmployeeProject", back_populates="employee")
     work_experiences = relationship("WorkExperience", back_populates="employee")
     certifications = relationship("Certification", back_populates="employee")
-    # Chatbot
-    chat_sessions = relationship("ChatSession", back_populates="user")
-    chat_messages = relationship("ChatMessage", back_populates="user")

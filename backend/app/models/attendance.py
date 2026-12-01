@@ -17,7 +17,7 @@ class Attendance(BaseModel, TimestampMixin):
     
     employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False)
     date = Column(DateTime, nullable=False, index=True)
-    check_in = Column(Time, nullable=False)
+    check_in = Column(Time)  # NULL when HR records an absence
     check_out = Column(Time)
     working_hours = Column(Float, default=0.0)
     status = Column(Enum(AttendanceStatus), default=AttendanceStatus.PRESENT, nullable=False)

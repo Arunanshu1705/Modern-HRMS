@@ -1,13 +1,14 @@
 """
-HR / Admin > Projects ("Project Staffing"). Create projects, pick one, filter employees by skill /
-experience / tool and add them to the project team.
+HR / Admin > Projects ("Project Staffing"). Create projects with required skills, pick one, filter
+employees by skill / experience / tool and add the best matches to the project team.
 """
 from datetime import date, timedelta
 
 import streamlit as st
 
+from services.api_client import attempt
 from utils import store
-from utils.admin_layout import abtn, act, acts, admin_head, initials
+from utils.admin_layout import abtn, act, acts, admin_head, initials, open_dialog, run_dialogs
 from utils.ui import card_title, compact, esc
 
 EXTRA_CSS = """
@@ -21,12 +22,13 @@ EXTRA_CSS = """
 </style>
 """
 EXP_OPTS = {"Any experience": 0, "1+ years": 1, "3+ years": 3, "5+ years": 5, "7+ years": 7}
-STATUS_TONE = {"Active": ("p-ok", "#e3f8ee", "#0e9f6e"), "Pending": ("p-warn", "#fff3dc", "#d97706"), "Planning": ("p-info", "#e8f0ff", "#2563eb")}
+STATUSES = ["Planning", "Active", "Pending", "Completed"]
+STATUS_TONE = {"Active": ("#e3f8ee", "#0e9f6e"), "Pending": ("#fff3dc", "#d97706"), "Planning": ("#e8f0ff", "#2563eb"), "Completed": ("#f1f4f9", "#64748b")}
 BAR = {"blue": "#2563eb", "amber": "#f59e0b", "green": "#10b981"}
 
 
-def _fmt(d: date) -> str:
-    return f"{d:%b} {d.day}, {d.year}"
+def _fmt(d: date | None) -> str:
+    return f"{d:%b} {d.day}, {d.year}" if d else "Not set"
 
 
 def _select(name: str) -> None:
@@ -34,10 +36,27 @@ def _select(name: str) -> None:
 
 
 def _toggle(eid: int) -> None:
-    e = store.get_employee(eid)
     p = next((x for x in store.projects() if x["name"] == st.session_state.get("pj_staff")), None)
-    if e and p:
-        store.toggle_member(p["id"], e["name"])
+    if p:
+        store.toggle_member(p["id"], eid)
+
+
+@st.dialog("Edit project")
+def edit_dialog(pid):
+    p = next((x for x in store.projects() if x["id"] == pid), None)
+    if not p:
+        st.warning("This project no longer exists.")
+        return
+    with st.form(f"prj_edit_{pid}", border=False):
+        status = st.selectbox("Status", STATUSES, index=STATUSES.index(p["status"]) if p["status"] in STATUSES else 0)
+        progress = st.slider("Progress (%)", 0, 100, p["progress"])
+        deadline = st.date_input("Target deadline", value=p["deadline"] or date.today() + timedelta(days=30), format="DD-MM-YYYY")
+        desc = st.text_area("Description", value=p["desc"])
+        ok = st.form_submit_button("Save changes", type="primary", use_container_width=True)
+    if ok and attempt(store.update_project, pid, status, progress, deadline, desc):
+        st.rerun()
+    if st.button("Archive project", key=f"prj_del_{pid}", use_container_width=True) and attempt(store.delete_project, pid):
+        st.rerun()
 
 
 def _show_form(flag: bool) -> None:
@@ -49,7 +68,7 @@ def _project_cards(selected: str) -> str:
     for p in store.projects():
         sel = p["name"] == selected
         tone = BAR.get(p["tone"], "#2563eb")
-        _, bg, fg = STATUS_TONE.get(p["status"], STATUS_TONE["Planning"])
+        bg, fg = STATUS_TONE.get(p["status"], STATUS_TONE["Planning"])
         names = ", ".join(p["team"])
         avs = "".join(f"<i>{esc(initials(n))}</i>" for n in p["team"][:4])
         who = f'<span>{esc(names)}</span>' if p["team"] else '<span class="none">No team members yet</span>'
@@ -60,7 +79,7 @@ def _project_cards(selected: str) -> str:
                 f'<div class="a-prog"><span>PROGRESS</span><b>{p["progress"]}%</b></div>'
                 f'<div class="a-pbar"><i style="width:{p["progress"]}%;background:{tone}"></i></div>'
                 f'<div class="a-team">PROJECT TEAM · {len(p["team"])}</div><div class="a-avs"><div class="st">{avs}</div>{who}</div>'
-                f'<div class="a-pf"><div><small>DEADLINE</small><b>{_fmt(p["deadline"])}</b></div>{btn}</div></div>')
+                f'<div class="a-pf"><div><small>DEADLINE</small><b>{_fmt(p["deadline"])}</b></div><span class="a-acts">{abtn(f"pj_edit_{p['id']}", "Edit")}{btn}</span></div></div>')
     return f'<div class="u"><div class="a-pgrid">{out}</div></div>'
 
 
@@ -76,7 +95,7 @@ def render_admin_projects():
     s.setdefault("pj_form", False)
 
     with st.container(horizontal=True, key="aprj_head", vertical_alignment="center"):
-        st.markdown(compact(f'<div class="u"><h2 class="a-ph">{len(projs)} active project{"s" if len(projs) != 1 else ""}</h2>'
+        st.markdown(compact(f'<div class="u"><h2 class="a-ph">{len(projs)} project{"s" if len(projs) != 1 else ""}</h2>'
                             f'<p class="a-ps">Create a project, then build its team below.</p></div>'), unsafe_allow_html=True)
         st.button("＋ Add Project", key="ubp_prj_add", on_click=_show_form, args=(True,))
 
@@ -89,7 +108,11 @@ def render_admin_projects():
                 c1, c2 = st.columns(2)
                 name = c1.text_input("Project name", placeholder="Project name")
                 deadline = c2.date_input("Target deadline", value=date.today() + timedelta(days=30), format="DD-MM-YYYY")
-                status = st.selectbox("Status", ["Planning", "Active", "Pending"])
+                status = st.selectbox("Status", STATUSES[:3])
+                skill_names, tool_names = (sorted(c) for c in store.catalogue())
+                c3, c4 = st.columns(2)
+                need_skills = c3.multiselect("Required skills", skill_names)
+                need_tools = c4.multiselect("Useful tools", tool_names)
                 desc = st.text_area("Project description", placeholder="Describe the project goals, deliverables, and scope...", height=110)
                 with st.container(horizontal=True, key="afoot_proj"):
                     cancel = st.form_submit_button("Cancel")
@@ -102,9 +125,8 @@ def render_admin_projects():
                     st.error("Project name is required.")
                 elif name.strip().lower() in [n.lower() for n in names]:
                     st.error("A project with this name already exists.")
-                else:
-                    p = store.add_project(name, desc, status, deadline)
-                    s["pj_staff"], s["pj_form"] = p["name"], False
+                elif attempt(store.add_project, name, desc, status, deadline, need_skills, need_tools):
+                    s["pj_staff"], s["pj_form"] = name.strip(), False
                     st.rerun()
 
     st.markdown(_project_cards(s["pj_staff"]), unsafe_allow_html=True)
@@ -125,6 +147,9 @@ def render_admin_projects():
             st.markdown(f'<div class="u"><span class="a-count">{len(cands)} match{"es" if len(cands) != 1 else ""}</span></div>', unsafe_allow_html=True)
 
     project = next((p for p in projs if p["name"] == proj_name), None)
+    scores = store.match_scores(project["id"]) if project else {}
+    if scores:
+        cands.sort(key=lambda e: scores.get(e["id"], 0), reverse=True)
     if not names:
         st.markdown('<div class="u"><div class="u-card"><div class="u-empty">Create a project to start building a team.</div></div></div>', unsafe_allow_html=True)
     elif not cands:
@@ -132,12 +157,13 @@ def render_admin_projects():
     else:
         cards = ""
         for e in cands:
-            on = project and e["name"] in project["team"]
+            on = project and e["id"] in project["team_ids"]
+            match = f' · <b style="color:#0e9f6e">{scores[e["id"]]:.0f}% match</b>' if e["id"] in scores else ""
             sk = "".join(f"<i>{esc(x)}</i>" for x in e["skills"]) or "<i>—</i>"
             tl = "".join(f'<i class="t">{esc(x)}</i>' for x in e["tools"]) or '<i class="t">—</i>'
             lab = f'Added to {esc(proj_name)}' if on else f'Add to {esc(proj_name)}'
             cards += (f'<div class="a-cand"><div class="hd"><div class="av">{esc(initials(e["name"]))}</div><div><b class="n">{esc(e["name"])}</b>'
-                      f'<span class="m">{esc(e["title"])} · {e["exp"]} years</span></div></div>'
+                      f'<span class="m">{esc(e["role"])} · {e["exp"]:.1f} years{match}</span></div></div>'
                       f'<div class="lb">SKILLS</div><div class="a-chips">{sk}</div><div class="lb">TOOLS &amp; TECHNOLOGIES</div><div class="a-chips">{tl}</div>'
                       f'<span class="a-add{" on" if on else ""} aact aact-pj_tog_{e["id"]}">{lab}</span></div>')
         st.markdown(f'<div class="u"><div class="a-cgrid">{cards}</div></div>', unsafe_allow_html=True)
@@ -145,8 +171,7 @@ def render_admin_projects():
     with acts():
         for p in store.projects():
             act(f"pj_sel_{p['id']}", _select, p["name"])
-        for e in store.employees():
+            act(f"pj_edit_{p['id']}", open_dialog, "edit", p["id"])
+        for e in emps:
             act(f"pj_tog_{e['id']}", _toggle, e["id"])
-
-
-render_admin_skill_match = render_admin_projects
+    run_dialogs({"edit": edit_dialog})

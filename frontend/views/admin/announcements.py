@@ -1,17 +1,18 @@
 """
 HR / Admin > Announcements and Holidays.
-Everything published here is stored in utils.store and shows up in the Employee portal.
+Everything published here shows up in the Employee portal.
 """
 import calendar
 from datetime import date
 
 import streamlit as st
 
+from services.api_client import attempt
 from utils import store
 from utils.admin_layout import abtn, act, acts, admin_head, open_dialog, run_dialogs
 from utils.ui import card_title, esc
 
-CATEGORIES = ["COMPANY", "HR", "EVENTS", "IMPORTANT"]
+CATEGORIES = ["Company", "HR", "Events", "Important"]
 CAT_PILL = {"Company": "p-info", "Important": "p-bad", "Events": "p-warn", "HR": "p-ok"}
 HOLIDAY_TYPES = ["Public Holiday", "National Holiday", "Company Holiday", "Optional Holiday"]
 
@@ -30,18 +31,18 @@ def render_admin_announcements():
     with left:
         with st.container(key="uc_an_form"):
             st.markdown(card_title("Create announcement", "Published updates appear in both portals"), unsafe_allow_html=True)
-            with st.form("ann_form", clear_on_submit=True, border=False):
+            with st.form(f"ann_form_{st.session_state.get('ann_n', 0)}", border=False):
                 c1, c2 = st.columns([1, 1.2])
                 cat = c1.selectbox("Category", CATEGORIES)
-                title = c2.text_input("Title", placeholder="Announcement title")
+                title = c2.text_input("Title", placeholder="Announcement title", max_chars=200)
                 body = st.text_area("Message", placeholder="Write the update employees should see...", height=110)
                 with st.container(horizontal=True, key="afoot_ann"):
                     ok = st.form_submit_button("Publish Announcement", type="primary")
             if ok:
                 if not title.strip() or not body.strip():
                     st.error("Add a title and a message before publishing.")
-                else:
-                    store.add_announcement(cat.title() if cat != "HR" else "HR", title, body)
+                elif attempt(store.add_announcement, cat, title, body):
+                    st.session_state["ann_n"] = st.session_state.get("ann_n", 0) + 1  # empty form
                     st.rerun()
     with right:
         with st.container(key="uc_an_list"):
@@ -75,18 +76,18 @@ def edit_holiday_dialog(hid):
     if not h:
         st.warning("This holiday no longer exists.")
         return
-    y = h["year"] or date.today().year
     with st.form(f"hol_edit_{hid}", border=False):
         name = st.text_input("Holiday name", value=h["name"])
-        when = st.date_input("Date", value=date(y, h["month"], h["day"]), format="DD-MM-YYYY")
-        typ = st.selectbox("Holiday type", HOLIDAY_TYPES, index=HOLIDAY_TYPES.index(h["type"]) if h["type"] in HOLIDAY_TYPES else 0)
+        when = st.date_input("Date", value=h["date"], format="DD-MM-YYYY")
+        types = HOLIDAY_TYPES if h["type"] in HOLIDAY_TYPES else [*HOLIDAY_TYPES, h["type"]]
+        typ = st.selectbox("Holiday type", types, index=types.index(h["type"]))
+        yearly = st.checkbox("Repeats every year", value=h["yearly"])
         ok = st.form_submit_button("Save changes", type="primary", use_container_width=True)
     if ok:
         if not name.strip():
             st.error("Holiday name is required.")
-            return
-        store.update_holiday(hid, name, typ, when)
-        st.rerun()
+        elif attempt(store.update_holiday, hid, name, typ, when, yearly):
+            st.rerun()
 
 
 def render_admin_holidays():
@@ -95,28 +96,30 @@ def render_admin_holidays():
     with left:
         with st.container(key="uc_ah_form"):
             st.markdown(card_title("Add holiday", "Updates are shared with the employee holiday calendar"), unsafe_allow_html=True)
-            with st.form("hol_form", clear_on_submit=True, border=False):
+            with st.form(f"hol_form_{st.session_state.get('hol_n', 0)}", border=False):
                 c1, c2 = st.columns(2)
                 name = c1.text_input("Holiday name", placeholder="Holiday name")
                 when = c2.date_input("Date", value=date.today(), format="DD-MM-YYYY")
                 typ = st.selectbox("Holiday type", HOLIDAY_TYPES)
+                yearly = st.checkbox("Repeats every year")
                 with st.container(horizontal=True, key="afoot_hol"):
                     ok = st.form_submit_button("Add Holiday", type="primary")
             if ok:
                 if not name.strip():
                     st.error("Holiday name is required.")
-                else:
-                    store.add_holiday(name, typ, when)
+                elif attempt(store.add_holiday, name, typ, when, yearly):
+                    st.session_state["hol_n"] = st.session_state.get("hol_n", 0) + 1  # empty form
                     st.rerun()
     with right:
         with st.container(key="uc_ah_list"):
-            hols = sorted(store.holidays(), key=lambda h: ((h["year"] or date.today().year), h["month"], h["day"]))
+            hols = sorted(store.holidays(), key=lambda h: (h["date"].month, h["date"].day, h["date"].year))
             st.markdown(card_title("Company holiday calendar", f'{len(hols)} holiday{"s" if len(hols) != 1 else ""} configured'), unsafe_allow_html=True)
             rows = ""
             for h in hols:
-                d = date(h["year"] or date.today().year, h["month"], h["day"])
+                d = h["date"]
+                when_text = f"Every {d:%B} {d.day}" if h["yearly"] else _fmt(d)
                 rows += (f'<div class="a-row"><div class="a-hdate"><b>{d.day:02d}</b><span>{calendar.month_abbr[d.month].upper()}</span></div>'
-                         f'<div class="mid"><b class="t">{esc(h["name"])}</b><span class="s">{esc(h["type"])} · {_fmt(d)}</span></div>'
+                         f'<div class="mid"><b class="t">{esc(h["name"])}</b><span class="s">{esc(h["type"])} · {when_text}</span></div>'
                          f'<span class="a-acts">{abtn(f"hol_edit_{h["id"]}", "Edit")}{abtn(f"hol_del_{h["id"]}", "Delete", "bad")}</span></div>')
             if not rows:
                 rows = '<div class="a-empty">No holidays configured yet.</div>'

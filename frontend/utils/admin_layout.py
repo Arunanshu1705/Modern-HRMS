@@ -12,13 +12,16 @@ HR / Admin portal shell + shared building blocks.
 """
 from __future__ import annotations
 
+import csv
+import io
 from datetime import datetime
 
 import streamlit as st
-import streamlit.components.v1 as components
 
+from services.api_client import guarded
+from services.auth_service import logout
 from utils import store
-from utils.layout import SHELL_CSS, SHELL_ICONS, _data_uri, _logout, _svg
+from utils.layout import SHELL_CSS, SHELL_ICONS, _data_uri, _svg
 from utils.ui import compact, esc, go_to, inject_css
 
 SHELL_ICONS.update({
@@ -47,7 +50,7 @@ SLUG_OF = {page: slug for page, slug, _ in ADMIN_NAV}
 
 
 def admin_name() -> str:
-    return st.session_state.get("admin_name", "John Carter")
+    return st.session_state.get("user_name") or "HR Admin"
 
 
 # ======================================================================================
@@ -317,7 +320,7 @@ def _nav_css() -> str:
 
 
 # ======================================================================================
-# JavaScript (runs from a zero-height iframe, binds once on the parent window)
+# JavaScript (runs from a tiny iframe, binds once on the parent window)
 # ======================================================================================
 ADMIN_JS = """<script>
 (function () {
@@ -370,14 +373,15 @@ ADMIN_JS = """<script>
 def _notifs() -> list:
     a = store.attention()
     items = []
+    plural = lambda n: "" if n == 1 else "s"  # noqa: E731
     if a["leave"]:
-        items.append((f'{a["leave"]} leave request{"s" if a["leave"] != 1 else ""} awaiting approval', "Review and approve in Leave Requests", "Just now", "calendar", "#fff4dd", "#d97706", "leave", True))
+        items.append((f'{a["leave"]} leave request{plural(a["leave"])} awaiting approval', "Review and approve in Leave Requests", "", "calendar", "#fff4dd", "#d97706", "leave", True))
+    if a["accounts"]:
+        items.append((f'{a["accounts"]} account{plural(a["accounts"])} awaiting approval', "Approve sign-ins in Employees", "", "users", "#e6f8ef", "#059669", "employees", True))
     if a["timesheet"]:
-        items.append((f'{a["timesheet"]} timesheet flag{"s" if a["timesheet"] != 1 else ""}', "Attendance records need correction", "1 hour ago", "clock", "#e8f1ff", "#2563eb", "attendance", True))
+        items.append((f'{a["timesheet"]} missing check-out{plural(a["timesheet"])}', "Attendance records need correction", "", "clock", "#e8f1ff", "#2563eb", "attendance", True))
     if a["payroll"]:
-        items.append((f'{a["payroll"]} payroll change{"s" if a["payroll"] != 1 else ""}', "Review before the payroll cut-off", "Yesterday", "card", "#f1eaff", "#7c3aed", "payroll", False))
-    if a["starters"]:
-        items.append((f'{a["starters"]} new starters', "Complete onboarding in Employees", "2 days ago", "users", "#e6f8ef", "#059669", "employees", False))
+        items.append((f'{a["payroll"]} unpaid payroll record{plural(a["payroll"])}', "Mark as paid in Payroll", "", "card", "#f1eaff", "#7c3aed", "payroll", False))
     return items
 
 
@@ -416,7 +420,7 @@ def render_admin_shell(active: str) -> None:
         <div class="tb-pf ago go-overview">Open overview</div></div></div>
       <span class="ab-so ago go-logout">Sign out</span>
       <div class="tb-dd" data-dd="user"><div class="tb-trig tb-usr"><span class="tb-ava">{esc(initials)}</span></div>
-        <div class="tb-panel tb-panel-u"><div class="tb-ph tb-ph-u"><span class="tb-ava">{esc(initials)}</span><div><b>{esc(name)}</b><span>Super Admin</span></div></div>
+        <div class="tb-panel tb-panel-u"><div class="tb-ph tb-ph-u"><span class="tb-ava">{esc(initials)}</span><div><b>{esc(name)}</b><span>HR / Admin</span></div></div>
         <div class="tb-l ago go-employees"><div class="tb-n-ic" style="background:#eef2ff;color:#4338ca">{_svg("users", 18)}</div><div><b>Employee directory</b><span>People and roles</span></div></div>
         <div class="tb-l ago go-announcements"><div class="tb-n-ic" style="background:#f1eaff;color:#7c3aed">{_svg("megaphone", 18)}</div><div><b>Announcements</b><span>Publish company updates</span></div></div>
         <div class="tb-l tb-out ago go-logout"><div class="tb-n-ic" style="background:#fee9e9;color:#dc2626">{_svg("logout", 18)}</div><div><b>Sign out</b></div></div></div></div>
@@ -424,7 +428,7 @@ def render_admin_shell(active: str) -> None:
     """), unsafe_allow_html=True)
 
     with st.sidebar:
-        st.markdown(compact(f"""
+        st.markdown(compact("""
         <div class="sb-brand"><div class="sb-logo"><svg width="32" height="32" viewBox="0 0 28 28" fill="none">
         <rect x="4.5" y="9" width="4.6" height="14" rx="2.3" fill="#fff" transform="rotate(-10 6.8 16)"/>
         <rect x="11.7" y="4.5" width="4.6" height="19" rx="2.3" fill="#fff"/>
@@ -434,12 +438,12 @@ def render_admin_shell(active: str) -> None:
         """), unsafe_allow_html=True)
         for page, slug, _ in ADMIN_NAV:
             st.button(page, key=f"nav_{slug}" + ("__act" if page == active else ""), use_container_width=True, on_click=_nav, args=(page,))
-        st.button("Sign out", key="side_logout", on_click=_logout)
+        st.button("Sign out", key="side_logout", on_click=logout)
         st.markdown(compact(f"""
-        <div class="ab-user"><div class="av">{esc(initials)}</div><div><b>{esc(name)}</b><span class="r">Super Admin</span></div></div>
+        <div class="ab-user"><div class="av">{esc(initials)}</div><div><b>{esc(name)}</b><span class="r">HR / Admin</span></div></div>
         """), unsafe_allow_html=True)
 
-    components.html(ADMIN_JS, height=0)
+    st.iframe(ADMIN_JS, height=1)
 
 
 # ======================================================================================
@@ -477,7 +481,7 @@ def acts():
 
 
 def act(key: str, fn, *args) -> None:
-    st.button("·", key=f"act_{key}", on_click=fn, args=args)
+    st.button("·", key=f"act_{key}", on_click=guarded(fn), args=args)
 
 
 def abtn(key: str, label: str, tone: str = "") -> str:
@@ -498,11 +502,14 @@ def initials(name: str) -> str:
     return "".join(p[0] for p in name.split()[:2]).upper()
 
 
+def _csv_safe(value):
+    """Keep spreadsheets from running text that starts like a formula."""
+    return "'" + value if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
 def csv_text(headers, rows) -> str:
-    import csv
-    import io
     buf = io.StringIO()
     wr = csv.writer(buf)
     wr.writerow(headers)
-    wr.writerows(rows)
+    wr.writerows([[_csv_safe(v) for v in row] for row in rows])
     return buf.getvalue()

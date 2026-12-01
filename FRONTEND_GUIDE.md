@@ -1,84 +1,45 @@
-# PeopleHub HRMS - Frontend Architecture & Quick Guide
+# PeopleHub HRMS - Frontend Guide
 
-This frontend is designed to be **clean, compact, modular, and easy to explain** for project presentations, viva evaluations, and daily development.
+The frontend is a Streamlit app. It holds no data of its own: every page reads from and writes to the FastAPI
+backend, so start the backend first (see [README.md](README.md)).
 
----
-
-## 📁 Clean Folder Structure
+## Folder structure
 
 ```
-Modern-HRMS/
-│
-├── frontend/
-│   ├── app.py                     # Main router: initializes state & routes to views
-│   │
-│   ├── components/                # Reusable UI widgets
-│   │   ├── sidebar.py             # Role-based sidebar menu & logout
-│   │   ├── header.py              # Page header banner with role & user badge
-│   │   └── chatbot_widget.py      # AI Chatbot popup widget (SRS Module #10)
-│   │
-│   ├── views/                     # All portal screen views
-│   │   ├── auth_view.py           # Role-based login page (SRS Module #1)
-│   │   │
-│   │   ├── employee/              # 👤 Employee Portal Pages
-│   │   │   ├── dashboard.py       # Metrics, quick shortcuts & announcements
-│   │   │   ├── attendance.py      # Punch in/out & monthly logs (SRS Module #3)
-│   │   │   ├── leave.py           # Leave quotas & apply form (SRS Module #4)
-│   │   │   ├── payroll.py         # Salary breakdown & payslip download (SRS Module #5)
-│   │   │   ├── skills.py          # CV & skills indexed in ChromaDB (SRS Module #6)
-│   │   │   └── updates.py         # Announcements & holiday calendar (SRS Modules #7 & #8)
-│   │   │
-│   │   └── admin/                 # 🛠️ HR / Admin Portal Pages
-│   │       ├── dashboard.py       # Workforce KPIs & 1-click approvals
-│   │       ├── employees.py       # Employee directory & add employee (SRS Module #2)
-│   │       ├── attendance_ov.py   # Org attendance trends & logs (SRS Module #3)
-│   │       ├── leave_mgmt.py      # Approve/reject leave requests (SRS Module #4)
-│   │       ├── payroll_mgmt.py    # Salary structures & generate payslips (SRS Module #5)
-│   │       ├── skill_match.py     # ChromaDB Vector Skill Matcher (SRS Module #6)
-│   │       ├── announcements.py   # Manage announcements & holidays (SRS Modules #7 & #8)
-│   │       └── reports.py         # Exportable reports with CSV download (SRS Module #9)
-│   │
-│   ├── services/                  # Logic & Services
-│   │   ├── auth_service.py        # Login validation (Figma demo credentials)
-│   │   ├── ai_service.py          # AI Chatbot NLP & smart navigation
-│   │   └── api_client.py          # Backend HTTP client
-│   │
-│   └── utils/                     # Helpers
-│       ├── formatting.py          # CSS styling, currency formatting, badge pills
-│       └── session.py             # In-memory session state & data store
-│
-├── run_app.bat                    # One-click launcher script
-└── README.md
+frontend/
+├── app.py                     # Routing: sign-in -> employee portal or HR portal, error handling
+├── components/
+│   └── chatbot_widget.py      # AI assistant: page, floating widget, HR version
+├── services/
+│   ├── api_client.py          # fetch() / send(), short cache, error messages
+│   └── auth_service.py        # Sign in, register, sign out, expired sessions
+├── utils/
+│   ├── me.py                  # Employee portal data (own records only)
+│   ├── store.py               # HR portal data
+│   ├── layout.py              # Employee sidebar, top bar, notifications
+│   ├── admin_layout.py        # HR sidebar, top bar, table buttons, CSV
+│   └── ui.py                  # Icons, CSS, cards, tables, charts
+└── views/
+    ├── auth_view.py           # Public home page: sign in / register
+    ├── employee/              # dashboard, attendance, leave, payroll, skills, updates
+    └── admin/                 # dashboard, employees, attendance_ov, leave_mgmt, payroll_mgmt,
+                               # skill_match, announcements, reports
 ```
 
----
+## How a page works
 
-## 🔑 Demo Credentials (Figma Specifications)
+- **Reading:** a view calls a function in `utils/me.py` or `utils/store.py`, which calls `fetch()`. Results are
+  cached for 15 seconds per browser session, because Streamlit reruns the page on every click.
+- **Writing:** `send()` drops that cache, so the page shows the change at once.
+- **Errors:** button callbacks are wrapped in `guarded()` (message as a toast), forms and dialogs use `attempt()`
+  (message in place). Anything else is caught in `app.py`.
+- **Buttons inside tables:** HTML tables cannot hold Streamlit buttons, so `abtn("key", "Label")` draws a span
+  and `act("key", callback)` registers the hidden button it presses.
 
-### 1. HR / Admin Portal
-- **User ID:** `Pabitra` &nbsp;|&nbsp; **Password:** `Pabi`
-- **User ID:** `Arunanshu` &nbsp;|&nbsp; **Password:** `Arun`
+## Skill matching
 
-### 2. Employee Portal
-- **User ID:** `PH-2048` &nbsp;|&nbsp; **Password:** `PeopleHub`
+A project can list required skills and useful tools. The backend scores every employee: a requirement counts
+fully when the level and years are met, half when the skill is present below them, and mandatory requirements
+weigh double. The HR Projects page sorts candidates by that score.
 
-*(Quick 1-click login test buttons are also available right on the login screen for rapid testing.)*
-
----
-
-## ⚡ ChromaDB Integration Points
-- **Admin Skill Matcher (`views/admin/skill_match.py`):** Uses ChromaDB vector search concepts to match candidate employees against required skills, tools, and experience with a percentage match ranking.
-- **Employee CV & Skills (`views/employee/skills.py`):** Displays real-time vector embedding status for each employee profile.
-- **AI Chatbot (`components/chatbot_widget.py`):** Assistant is aware of employee skills, attendance, and leaves.
-
----
-
-## 🚀 How to Run
-
-1. Open your terminal in the workspace root.
-2. Run:
-   ```powershell
-   streamlit run frontend/app.py
-   ```
-   *(Or simply double-click `run_app.bat`)*
-3. Open [http://localhost:8501](http://localhost:8501) in your browser.
+Demo accounts are listed in [README.md](README.md#demo-accounts).

@@ -1,26 +1,37 @@
 """
 HR / Admin > Leave Requests. Review, approve / reject, search, filter, leave policy.
-Requests submitted from the Employee portal land here through utils.store.
+Requests submitted from the Employee portal land here.
 """
 import streamlit as st
 
+from services.api_client import attempt
 from utils import store
 from utils.admin_layout import abtn, act, acts, admin_head, open_dialog, run_dialogs, toolbar
 from utils.ui import card_title, esc, pill, table
 
-STATUS_OPTS = ["All", "Pending", "Approved", "Rejected"]
+STATUS_OPTS = ["All", "Pending", "Approved", "Rejected", "Cancelled"]
 
 
-def _decide(rid: int, status: str) -> None:
-    store.set_leave_status(rid, status)
+@st.dialog("Reject leave request")
+def reject_dialog(rid):
+    r = next((x for x in store.leave_list() if x["id"] == rid), None)
+    if not r:
+        st.warning("This request no longer exists.")
+        return
+    st.markdown(f'**{r["emp"]}** · {r["type"]} · {store.fmt_range(r)}')
+    with st.form(f"lv_reject_{rid}", border=False):
+        reason = st.text_input("Reason (the employee sees this)", max_chars=500)
+        ok = st.form_submit_button("Reject request", type="primary", use_container_width=True)
+    if ok and attempt(store.reject_leave, rid, reason.strip()):
+        st.rerun()
 
 
 @st.dialog("Filter leave requests")
 def filter_dialog(_=None):
     s = st.session_state
-    types = ["All"] + store.LEAVE_TYPES
+    types = ["All"] + [t["name"] for t in store.leave_types()]
     status = st.selectbox("Status", STATUS_OPTS, index=STATUS_OPTS.index(s.get("lv_f_status", "All")))
-    kind = st.selectbox("Leave type", types, index=types.index(s.get("lv_f_type", "All")))
+    kind = st.selectbox("Leave type", types, index=types.index(s["lv_f_type"]) if s.get("lv_f_type") in types else 0)
     c1, c2 = st.columns(2)
     if c1.button("Clear", key="lvf_clear", use_container_width=True):
         s["lv_f_status"] = s["lv_f_type"] = "All"
@@ -32,14 +43,15 @@ def filter_dialog(_=None):
 
 @st.dialog("Leave policy")
 def policy_dialog(_=None):
-    st.caption("Annual entitlement (days per employee) for each leave type.")
-    pol = store.policy()
+    st.caption("Annual entitlement (days per employee). This year's balances are updated too.")
+    types = store.leave_types()
     with st.form("lv_policy_form", border=False):
-        vals = {k: st.number_input(k, min_value=0, max_value=365, value=int(v), key=f"pol_{k}") for k, v in pol.items()}
+        vals = {t["id"]: st.number_input(t["name"], min_value=0, max_value=365, value=t["days_allowed"], key=f"pol_{t['id']}") for t in types}
         ok = st.form_submit_button("Save policy", type="primary", use_container_width=True)
     if ok:
-        pol.update({k: int(v) for k, v in vals.items()})
-        st.rerun()
+        changed = [(t["id"], vals[t["id"]]) for t in types if vals[t["id"]] != t["days_allowed"]]
+        if all(attempt(store.set_leave_days, ident, int(days)) for ident, days in changed):
+            st.rerun()
 
 
 def render_admin_leave():
@@ -53,7 +65,7 @@ def render_admin_leave():
         if st.button("Leave Policy", key="ubp_lv_policy"):
             policy_dialog()
 
-    recs = store.leave_list()
+    recs = all_recs = store.leave_list()
     if s.get("lv_f_status", "All") != "All":
         recs = [r for r in recs if r["status"] == s["lv_f_status"]]
     if s.get("lv_f_type", "All") != "All":
@@ -70,16 +82,20 @@ def render_admin_leave():
             i = r["id"]
             if r["status"] == "Pending":
                 actions = abtn(f"lv_ok_{i}", "Approve", "ok") + abtn(f"lv_no_{i}", "Reject", "bad")
-            else:
+            elif r["status"] in ("Approved", "Rejected"):
                 actions = abtn(f"lv_re_{i}", "Reopen")
-            rows.append([f'<span class="a-name" title="{esc(r["reason"])}">{esc(r["emp"])}</span>', esc(r["type"]), esc(store.fmt_range(r)),
+            else:
+                actions = ""
+            rows.append([f'<span class="a-name">{esc(r["emp"])}</span><br><span style="color:#8b96a8">{esc(r["reason"])}</span>', esc(r["type"]), esc(store.fmt_range(r)),
                          store.fmt_days(r["days"]), pill(r["status"]), f'<span class="a-acts">{actions}</span>'])
         st.markdown(table(["Employee", "Leave Type", "Date", "Duration", "Status", "Actions"], rows), unsafe_allow_html=True)
 
     with acts():
-        for r in store.leave_list():
+        for r in all_recs:
             i = r["id"]
-            act(f"lv_ok_{i}", _decide, i, "Approved")
-            act(f"lv_no_{i}", _decide, i, "Rejected")
-            act(f"lv_re_{i}", _decide, i, "Pending")
-    run_dialogs({})
+            if r["status"] == "Pending":
+                act(f"lv_ok_{i}", store.approve_leave, i)
+                act(f"lv_no_{i}", open_dialog, "reject", i)
+            elif r["status"] in ("Approved", "Rejected"):
+                act(f"lv_re_{i}", store.reopen_leave, i)
+    run_dialogs({"reject": reject_dialog})

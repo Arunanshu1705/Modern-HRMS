@@ -7,7 +7,7 @@ from datetime import datetime
 import streamlit as st
 
 from utils import store
-from utils.admin_layout import abtn, act, acts, admin_head, admin_name
+from utils.admin_layout import act, acts, admin_head, admin_name
 from utils.ui import card_title, compact, esc, go_to, icon, inject_css, pill, table
 
 EXTRA_CSS = """
@@ -57,14 +57,14 @@ def _open_dept(label: str) -> None:
 
 def render_admin_dashboard():
     inject_css(EXTRA_CSS)
-    t, a, o = store.totals(), store.attention(), store.get_store()["org"]
+    t, a = store.totals(), store.attention()
     active, assigned = store.project_stats()
     hour = datetime.now().hour
     greet = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
     admin_head(f"{greet}, {admin_name().split()[0]}", "Here's what needs your attention across PeopleHub today.")
 
     arrow = '<span class="arr"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M8 7h9v9"/></svg></span>'
-    tiles = [("Total Employees", t["total"], f'+{t["new_quarter"]} this month', "#e8f0ff", "#4f86f7", "employees"),
+    tiles = [("Total Employees", t["total"], f'+{t["new_month"]} this month', "#e8f0ff", "#4f86f7", "employees"),
              ("Present Today", t["present"], f'{t["pct_present"]} attendance', "#e3f8ee", "#3dbb98", "attendance"),
              ("On Leave", t["on_leave"], f'{a["leave"]} requests pending', "#f1eaff", "#9f6bf0", "leave"),
              ("Active Projects", active, f"{assigned} employees assigned", "#fff3dc", "#f0a93b", "projects")]
@@ -80,16 +80,16 @@ def render_admin_dashboard():
                 st.markdown(card_title("Workforce overview", "Headcount growth over the selected period"), unsafe_allow_html=True)
                 rng = st.selectbox("Range", list(RANGES), index=1, label_visibility="collapsed", key="ao_range")
             labels, vals = store.headcount_series(RANGES[rng])
-            growth = (vals[-1] - vals[0]) / vals[0] * 100
+            growth = f"{(vals[-1] - vals[0]) / vals[0] * 100:+.1f}%" if vals[0] else f"+{vals[-1]}"
             st.markdown(compact(f"""<div class="u">{_area_chart(labels, vals)}
             <div class="a-foot3"><div><small>CURRENT HEADCOUNT</small><b>{vals[-1]}</b></div>
-            <div><small>{RANGES[rng]} MONTH GROWTH</small><b class="g">{growth:+.1f}%</b></div>
-            <div><small>AVG. TENURE</small><b>{esc(o["avg_tenure"].replace(" yrs", " years"))}</b></div></div></div>"""), unsafe_allow_html=True)
+            <div><small>GROWTH · {esc(rng.upper())}</small><b class="g">{growth}</b></div>
+            <div><small>AVG. TENURE</small><b>{esc(t["tenure"].replace(" yrs", " years"))}</b></div></div></div>"""), unsafe_allow_html=True)
     with right:
         with st.container(key="uc_ao_att"):
             st.markdown(card_title("Needs attention", "Items waiting for your review"), unsafe_allow_html=True)
-            rows = [(a["leave"], "Leave requests", "Awaiting approval", "leave"), (a["timesheet"], "Timesheet flags", "Require correction", "attendance"),
-                    (a["payroll"], "Payroll changes", "Before cut-off", "payroll"), (a["starters"], "New starters", "Complete onboarding", "employees")]
+            rows = [(a["leave"], "Leave requests", "Awaiting approval", "leave"), (a["timesheet"], "Missing check-outs", "Require correction", "attendance"),
+                    (a["payroll"], "Unpaid payroll", "Mark as paid", "payroll"), (a["accounts"], "New accounts", "Approve sign-in", "employees")]
             html = "".join(
                 f'<div class="a-att ago go-{g}"><div class="cnt{"" if n else " z"}">{n}</div><div><b>{esc(tt)}</b><span class="s">{esc(s)}</span></div>'
                 f'<span class="ch">{icon("chev", 16)}</span></div>' for n, tt, s, g in rows)
@@ -102,11 +102,11 @@ def render_admin_dashboard():
                 st.markdown(card_title("People by department", "Current employee distribution"), unsafe_allow_html=True)
                 st.markdown('<div class="u"><span class="a-link ago go-employees">View all</span></div>', unsafe_allow_html=True)
             br = store.dept_breakdown()
-            mx = max(c for _, c in br)
+            mx = max((c for _, c in br), default=1)
             html = ""
             for i, (lab, c) in enumerate(br):
-                html += (f'<div class="a-dept aact aact-dept_{i}"><span class="nm"><i style="background:{DEPT_COLORS[i]}"></i>{esc(lab)}</span>'
-                         f'<span class="bar"><i style="width:{c / mx * 100:.0f}%;background:{DEPT_COLORS[i]}"></i></span><b>{c}</b>'
+                html += (f'<div class="a-dept aact aact-dept_{i}"><span class="nm"><i style="background:{DEPT_COLORS[i % len(DEPT_COLORS)]}"></i>{esc(lab)}</span>'
+                         f'<span class="bar"><i style="width:{c / mx * 100:.0f}%;background:{DEPT_COLORS[i % len(DEPT_COLORS)]}"></i></span><b>{c}</b>'
                          f'<span class="p">{c / t["total"] * 100:.0f}%</span></div>')
             st.markdown(f'<div class="u" style="margin-top:10px">{html}</div>', unsafe_allow_html=True)
     with right:
@@ -122,6 +122,3 @@ def render_admin_dashboard():
     with acts():
         for i, (lab, _) in enumerate(store.dept_breakdown()):
             act(f"dept_{i}", _open_dept, lab)
-
-
-render_admin_overview = render_admin_dashboard

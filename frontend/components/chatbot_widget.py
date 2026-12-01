@@ -3,18 +3,15 @@ AI Assistant: full page (render_ai_assistant) and the floating chat widget (rend
 
 The widget is meant to be called once from the app shell, after the page content, so the
 round button + popup appear on every page. Both share st.session_state.chat.
-Replies are rule-based demo answers - swap `answer()` for a real LLM / API call.
+Every message goes to the backend assistant (/api/chatbot/chat), which applies the user's role.
 """
-from datetime import date, datetime
-
 import streamlit as st
 
-from utils import store
-from utils.ui import HOLIDAYS, compact, ensure_state, esc, go_to, icon, inject_css, page_head
+from services.api_client import ApiError, send
+from utils.ui import compact, ensure_state, esc, go_to, icon, inject_css, page_head
 
-GREETING = "Hi John! I'm your PeopleHub assistant. How can I help you today?"
 CHIPS = [("Show my leave balance", "leave balance"), ("Where is my payslip?", "payslip"),
-         ("Open attendance", "attendance"), ("Upcoming holidays", "holidays")]
+         ("My attendance", "my attendance"), ("Upcoming holidays", "holidays")]
 SUGGESTED = [("Apply for leave", "Leave"), ("View my payslip", "Payroll"), ("Check attendance", "Attendance")]
 
 EXTRA_CSS = """
@@ -43,7 +40,7 @@ EXTRA_CSS = """
 /* chip buttons + send form */
 [class*="st-key-ubc_"] button { border: 1px solid #cfd9f2 !important; background: #fff !important; border-radius: 999px !important; min-height: 34px; padding: 0 16px !important; color: #2748d8 !important; box-shadow: none; }
 [class*="st-key-ubc_"] button p { font-size: .64rem !important; font-weight: 600 !important; color: #2748d8 !important; }
-.st-key-ai_chips, .st-key-pop_chips { padding: 0 24px 0 72px; }
+.st-key-ai_chips, .st-key-pop_chips, .st-key-ai_confirm, .st-key-ai_open { padding: 0 24px 0 72px; } .st-key-pop_confirm, .st-key-pop_open { padding: 0 20px 12px 20px; }
 .st-key-ai_form, .st-key-pop_form { padding: 16px 24px 24px 24px; }
 [class*="st-key-ai_form"] form, [class*="st-key-pop_form"] form { border: none !important; padding: 0 !important; }
 [class*="st-key-ai_form"] input, [class*="st-key-pop_form"] input { font-size: .76rem; height: 48px; }
@@ -93,56 +90,74 @@ EXTRA_CSS = """
 """
 
 
-def _next_holiday() -> str:
-    today = date.today()
-    cands = []
-    for (m, d), (name, _) in HOLIDAYS.items():
-        for y in (today.year, today.year + 1):
-            dt = date(y, m, d)
-            if dt >= today:
-                cands.append((dt, name))
-    dt, name = min(cands)
-    return f"{name} on {dt:%b} {dt.day}, {dt.year}"
+# Page keys used by the backend -> page names of each portal
+PAGES = {"attendance": "Attendance", "leave": "Leave", "payroll": "Payroll", "cv_skills": "CV & Skills",
+         "announcements": "Announcements", "holidays": "Holidays"}
+ADMIN_PAGES = {**PAGES, "leave": "Leave Requests", "cv_skills": "Projects", "employees": "Employees", "reports": "Reports"}
 
 
-def answer(prompt: str):
-    """Rule-based demo replies. Returns (text, page_to_open_or_None)."""
-    q = prompt.lower()
-    s = st.session_state
-    if "leave" in q and ("balance" in q or "left" in q or "remaining" in q or "how many" in q):
-        return "You have 12 annual leave days remaining (of 24), 7 sick days and 4 casual days.", None
-    if "leave" in q:
-        pend = sum(1 for r in s.leave_requests if r["Status"] == "Pending")
-        return f"You have {pend} pending leave request(s). Open Leave to apply for time off.", "Leave"
-    if "pay" in q or "salary" in q:
-        return "Your April 2025 payslip is ready - net salary $6,425.00. You can download it from Payroll.", "Payroll"
-    if "attend" in q or "check" in q:
-        state = "You're checked in today." if s.get("checked_in") else "You haven't checked in yet today."
-        return f"{state} You have 18 present days this month.", "Attendance"
-    if "holiday" in q:
-        return f"The next company holiday is {_next_holiday()}.", None
-    if "skill" in q or "cv" in q:
-        return f"Your profile lists {len(s.skills)} skills. Open CV & Skills to update them.", "CV & Skills"
-    return "I can help with attendance, leave, payroll, CV & skills, announcements and holidays.", None
+def _greeting() -> str:
+    return f"Hi {(st.session_state.get('user_name') or 'there').split()[0]}! I'm your PeopleHub assistant. How can I help you today?"
 
 
-def _ask(prompt: str, navigate: bool = False):
+def _ask(prompt: str, admin: bool = False) -> None:
+    """Send one message to the backend assistant and keep the reply."""
     prompt = prompt.strip()
     if not prompt:
         return
-    reply, page = answer(prompt)
-    st.session_state.chat.append({"role": "user", "content": prompt})
-    st.session_state.chat.append({"role": "assistant", "content": reply})
-    if navigate and page:
-        go_to(page)
+    s = st.session_state
+    ensure_state()
+    s.chat.append({"role": "user", "content": prompt})
+    s.chat_proposal = None
+    body = {"message": prompt[:2000]}
+    if s.chat_session:
+        body["session_id"] = s.chat_session
+    try:
+        data = send("POST", "/chatbot/chat", body)
+    except ApiError as exc:
+        s.chat.append({"role": "assistant", "content": str(exc), "page": None})
+        return
+    s.chat_session = data["session_id"]
+    action = data.get("action_data") or {}
+    page = (ADMIN_PAGES if admin else PAGES).get(action.get("page")) if data["action_type"] == "navigate" else None
+    if data["action_type"] == "apply_leave":
+        s.chat_proposal = action
+    s.chat.append({"role": "assistant", "content": data["response"], "page": page})
 
 
-def _bubbles(include_greeting: bool = True) -> str:
-    sparkle = icon("sparkles", 18)
-    rows = []
-    if include_greeting:
-        rows.append(f'<div class="ai-row"><div class="ai-mini">{sparkle}</div><div class="ai-b">{esc(GREETING)}</div></div>')
-    return "".join(rows)
+def _confirm_leave() -> None:
+    s = st.session_state
+    proposal, s.chat_proposal = s.chat_proposal, None
+    if not proposal:
+        return
+    try:
+        send("POST", "/leave/request", {k: proposal[k] for k in ("leave_type_id", "start_date", "end_date", "reason")})
+        text = "Done. Your leave request was submitted and is waiting for HR approval."
+    except ApiError as exc:
+        text = f"I could not submit the request: {exc}"
+    s.chat.append({"role": "assistant", "content": text, "page": None})
+
+
+def _discard() -> None:
+    st.session_state.chat_proposal = None
+    st.session_state.chat.append({"role": "assistant", "content": "Okay, nothing was submitted.", "page": None})
+
+
+def _follow_up(prefix: str) -> None:
+    """Confirmation buttons, or a shortcut to the page the last reply is about."""
+    s = st.session_state
+    last = next((m for m in reversed(s.chat) if m["role"] == "assistant"), None)
+    if s.chat_proposal:
+        with st.container(horizontal=True, key=f"{prefix}_confirm"):
+            st.button("Confirm and submit", key=f"ubc_{prefix}_yes", on_click=_confirm_leave)
+            st.button("Cancel", key=f"ubc_{prefix}_no", on_click=_discard)
+    elif last and last.get("page"):
+        with st.container(horizontal=True, key=f"{prefix}_open"):
+            st.button(f"Open {last['page']}  ›", key=f"ubc_{prefix}_open", on_click=go_to, args=(last["page"],))
+
+
+def _text(content: str) -> str:
+    return esc(content).replace("\n", "<br>")
 
 
 def render_ai_assistant():
@@ -157,7 +172,7 @@ def render_ai_assistant():
         st.markdown(compact(f"""
         <div class="u"><div class="ai-side"><div class="ib">{icon("sparkles", 38, "#fff", 1.6)}</div>
         <h3>PeopleHub AI</h3><span class="ai-online">Online now</span>
-        <p>Ask me about company policies, payroll, leave, attendance, benefits, and more.</p>
+        <p>Ask me about payroll, leave, attendance, holidays, announcements and your skills.</p>
         <div class="ai-priv">{icon("sparkles", 20, "#fff")}<div><b>Private &amp; secure</b><span>Your conversations stay confidential.</span></div></div>
         </div></div>
         """), unsafe_allow_html=True)
@@ -167,25 +182,26 @@ def render_ai_assistant():
             st.markdown(compact(f"""
             <div class="u"><div class="ai-head" style="margin:-24px -24px 0 -24px"><div class="ai-ava">{icon("sparkles", 22)}</div>
             <div><div class="ai-ht">PeopleHub AI Assistant</div><div class="ai-hs"><i></i>Online · Replies instantly</div></div></div>
-            <div class="ai-msgs" style="padding:24px 0 14px 0;min-height:0">{_bubbles()}</div></div>
+            <div class="ai-msgs" style="padding:24px 0 14px 0;min-height:0"><div class="ai-row"><div class="ai-mini">{icon("sparkles", 18)}</div><div class="ai-b">{esc(_greeting())}</div></div></div></div>
             """), unsafe_allow_html=True)
             with st.container(horizontal=True, key="ai_chips"):
                 for i, (label, q) in enumerate(CHIPS):
-                    st.button(label, key=f"ubc_ai_{i}", on_click=_ask, args=(q, True))
+                    st.button(label, key=f"ubc_ai_{i}", on_click=_ask, args=(q,))
             history = "".join(
                 f'<div class="ai-row{" me" if m["role"] == "user" else ""}">'
                 + ("" if m["role"] == "user" else f'<div class="ai-mini">{icon("sparkles", 18)}</div>')
-                + f'<div class="ai-b">{esc(m["content"])}</div></div>'
-                for m in st.session_state.chat[-8:])
+                + f'<div class="ai-b">{_text(m["content"])}</div></div>'
+                for m in st.session_state.chat[-20:])
             st.markdown(f'<div class="u"><div class="ai-msgs" style="padding:18px 0 0 0;min-height:300px">{history}</div></div>',
                         unsafe_allow_html=True)
+            _follow_up("ai")
             with st.container(key="ai_form"):
                 with st.form("ai_page_form", clear_on_submit=True, border=False):
                     c1, c2 = st.columns([14, 1], vertical_alignment="center")
-                    text = c1.text_input("Message", placeholder="Ask about leave, payroll, attendance…", label_visibility="collapsed")
+                    text = c1.text_input("Message", placeholder="Ask about leave, payroll, attendance…", label_visibility="collapsed", max_chars=2000)
                     sent = c2.form_submit_button("➤")
                 if sent and text.strip():
-                    _ask(text, navigate=False)
+                    _ask(text)
                     st.rerun()
 
 
@@ -203,11 +219,12 @@ def render_chat_widget():
             <div><b>PeopleHub AI</b><span>Online now</span></div></div></div>
             """), unsafe_allow_html=True)
             st.button("✕", key="chat_close", on_click=lambda: s.update(chat_open=False))
-            msgs = "".join(f'<div class="pop-b{" me" if m["role"] == "user" else ""}">{esc(m["content"])}</div>' for m in s.chat[-4:])
+            msgs = "".join(f'<div class="pop-b{" me" if m["role"] == "user" else ""}">{_text(m["content"])}</div>' for m in s.chat[-6:])
             st.markdown(compact(f"""
-            <div class="u"><div class="pop-body"><div class="pop-b">Hi John! How can I help you today?</div>{msgs}
+            <div class="u"><div class="pop-body"><div class="pop-b">{esc(_greeting())}</div>{msgs}
             <div class="pop-sl">SUGGESTED</div></div></div>
             """), unsafe_allow_html=True)
+            _follow_up("pop")
             with st.container(key="pop_sugg"):
                 for i, (label, page) in enumerate(SUGGESTED):
                     st.button(label, key=f"ubn_pop_{i}", on_click=go_to, args=(page,))
@@ -223,63 +240,19 @@ def render_chat_widget():
     st.button("✕" if is_open else "✦", key="chat_fab", on_click=lambda: s.update(chat_open=not s.chat_open))
 
 
-render_employee_ai = render_ai_assistant
-
-
 # ======================================================================================
-# HR / Admin assistant (role-aware: it knows the admin modules and the live HR data)
+# HR / Admin assistant (same backend, admin pages)
 # ======================================================================================
 ADMIN_GREETING = "Hello! I can help you navigate HR operations, find workforce information, and open the correct admin module."
 ADMIN_CHIPS = [("Show pending leave requests", "pending leave requests"), ("Open employee directory", "employee directory"),
-               ("Find employees for a project", "find employees for a project"), ("Generate an HR report", "generate an HR report")]
-
-
-def admin_answer(prompt: str):
-    """Rule-based demo replies built from the live store. Returns (text, admin page to open or None)."""
-    q = prompt.lower()
-    t = store.totals()
-    if "leave" in q or "time off" in q or "approve" in q:
-        pend = [r for r in store.leave_list() if r["status"] == "Pending"]
-        who = ", ".join(f'{r["emp"]} ({store.fmt_range(r)})' for r in pend[:3])
-        return (f"There {'is' if len(pend) == 1 else 'are'} {len(pend)} pending leave request{'s' if len(pend) != 1 else ''}"
-                f"{': ' + who if who else ''}. Opening Leave Requests so you can approve or reject them."), "Leave Requests"
-    if "director" in q or "employee" in q or "headcount" in q or "people" in q:
-        return f"PeopleHub has {t['total']} employees, {t['present']} present today and {t['on_leave']} on leave. Opening the employee directory.", "Employees"
-    if "project" in q or "staff" in q or "skill" in q or "team" in q:
-        active, assigned = store.project_stats()
-        return f"There are {active} active projects with {assigned} employees assigned. Opening Project Staffing to match people by skill.", "Projects"
-    if "report" in q or "analytic" in q or "export" in q or "csv" in q:
-        return "You can create and download Workforce, Attendance, Payroll, Leave and Projects reports. Opening Reports.", "Reports"
-    if "payroll" in q or "salary" in q or "payslip" in q:
-        last = store.payroll()[0] if store.payroll() else None
-        extra = f" Latest run: {last['month']} ({last['status']})." if last else ""
-        return "Payroll is managed under Payroll." + extra, "Payroll"
-    if "attend" in q or "late" in q or "absent" in q:
-        return f"Today: {t['present']} present, {t['late']} late, {t['on_leave']} on leave and {t['absent']} absent. Opening Attendance.", "Attendance"
-    if "holiday" in q:
-        return "You can add, edit or remove company holidays; employees see the changes instantly. Opening Holidays.", "Holidays"
-    if "announce" in q or "news" in q or "publish" in q:
-        return "Publish an update and it appears in both portals. Opening Announcements.", "Announcements"
-    return "I can open Employees, Attendance, Leave Requests, Payroll, Projects, Announcements, Holidays or Reports. Try 'show pending leave requests'.", None
-
-
-def _admin_ask(prompt: str, navigate: bool = False) -> None:
-    prompt = prompt.strip()
-    if not prompt:
-        return
-    reply, page = admin_answer(prompt)
-    chat = st.session_state.setdefault("admin_chat", [])
-    chat.append({"role": "user", "content": prompt})
-    chat.append({"role": "assistant", "content": reply, "page": page})
-    if navigate and page:
-        go_to(page)
+               ("Who is in today?", "attendance overview"), ("Generate an HR report", "generate an HR report")]
 
 
 ADMIN_CSS = """
 <style>
 .st-key-a_open button { background: #fff !important; border: 1px solid #cfd9f2 !important; border-radius: 10px !important; min-height: 38px; padding: 0 16px !important; box-shadow: none; }
 .st-key-a_open button p { color: #2748d8 !important; font-size: .7rem !important; font-weight: 700 !important; }
-.st-key-a_open { padding: 0 22px 8px 22px; background: #fafbff; }
+.st-key-a_open, .st-key-a_confirm { padding: 0 22px 8px 22px; background: #fafbff; }
 </style>
 """
 
@@ -287,29 +260,26 @@ ADMIN_CSS = """
 def render_admin_assistant():
     from utils.admin_layout import admin_head
 
-    st.session_state.setdefault("admin_chat", [])
+    ensure_state()
     admin_head("HR AI Assistant", "Navigate HR operations and get role-aware workforce guidance.")
     st.markdown(compact(ADMIN_CSS), unsafe_allow_html=True)
-    chat = st.session_state.admin_chat
+    chat = st.session_state.chat
     with st.container(key="uc_a_chat"):
         bubbles = f'<div class="a-msg">{esc(ADMIN_GREETING)}</div>' + "".join(
-            f'<div class="a-msg{" me" if m["role"] == "user" else ""}">{esc(m["content"])}</div>' for m in chat[-10:])
+            f'<div class="a-msg{" me" if m["role"] == "user" else ""}">{_text(m["content"])}</div>' for m in chat[-20:])
         st.markdown(compact(f"""
         <div class="u"><div class="a-chead"><div class="ai">AI</div><div><b>PeopleHub HR Assistant</b><span>Role-aware · Admin access</span></div></div>
         <div class="a-msgs">{bubbles}</div></div>
         """), unsafe_allow_html=True)
-        last = next((m for m in reversed(chat) if m["role"] == "assistant"), None)
-        if last and last.get("page"):
-            with st.container(key="a_open"):
-                st.button(f"Open {last['page']}  ›", key="ubg_a_open", on_click=go_to, args=(last["page"],))
+        _follow_up("a")
         with st.container(horizontal=True, key="a_chips"):
             for i, (label, q) in enumerate(ADMIN_CHIPS):
-                st.button(label, key=f"ubc_a_{i}", on_click=_admin_ask, args=(q, True))
+                st.button(label, key=f"ubc_a_{i}", on_click=_ask, args=(q, True))
         with st.container(key="a_form"):
             with st.form("a_chat_form", clear_on_submit=True, border=False):
                 c1, c2 = st.columns([14, 1.6], vertical_alignment="center")
-                text = c1.text_input("Message", placeholder="Ask about HR operations...", label_visibility="collapsed")
+                text = c1.text_input("Message", placeholder="Ask about HR operations...", label_visibility="collapsed", max_chars=2000)
                 sent = c2.form_submit_button("Send", use_container_width=True)
             if sent and text.strip():
-                _admin_ask(text)
+                _ask(text, admin=True)
                 st.rerun()

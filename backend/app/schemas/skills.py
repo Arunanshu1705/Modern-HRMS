@@ -1,6 +1,10 @@
-from pydantic import BaseModel, Field
-from typing import Optional
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+import datetime as dt
+from typing import Literal, Optional
 from datetime import datetime
+
+
+ProjectStatus = Literal["Planning", "Active", "Pending", "Completed"]
 
 
 class SkillBase(BaseModel):
@@ -22,8 +26,7 @@ class SkillResponse(SkillBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class EmployeeSkillBase(BaseModel):
@@ -53,8 +56,33 @@ class EmployeeSkillResponse(EmployeeSkillBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+
+class NamedSkillCreate(BaseModel):
+    """Add a skill or tool by name; unknown names are added to the catalogue."""
+    name: str = Field(..., min_length=1, max_length=100)
+    proficiency_level: int = Field(default=3, ge=1, le=5)
+    years_of_experience: float = Field(default=0.0, ge=0, le=60)
+
+
+class ProfileUpdate(BaseModel):
+    """HR edit of an employee's skill and tool names."""
+    skills: Optional[list[str]] = None
+    tools: Optional[list[str]] = None
+
+
+class StaffingProfile(BaseModel):
+    employee_id: int
+    employee_name: str
+    skills: list[str]
+    tools: list[str]
+    total_experience: float
+
+
+class ProjectMember(BaseModel):
+    employee_id: int
+    employee_name: str
 
 
 class ToolBase(BaseModel):
@@ -76,8 +104,7 @@ class ToolResponse(ToolBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class EmployeeToolBase(BaseModel):
@@ -107,8 +134,7 @@ class EmployeeToolResponse(EmployeeToolBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ProjectBase(BaseModel):
@@ -119,22 +145,41 @@ class ProjectBase(BaseModel):
     end_date: Optional[str] = None
     client: Optional[str] = None
     technology_stack: Optional[str] = None
+    status: ProjectStatus = "Planning"
+    progress: int = Field(default=0, ge=0, le=100)
 
 
 class ProjectCreate(ProjectBase):
     """Schema for creating project."""
-    pass
+    start_date: Optional[dt.date] = None
+    end_date: Optional[dt.date] = None
+
+
+class ProjectUpdate(BaseModel):
+    """Schema for updating project."""
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    description: Optional[str] = None
+    end_date: Optional[dt.date] = None
+    status: Optional[ProjectStatus] = None
+    progress: Optional[int] = Field(None, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def _no_null_required(self):
+        for name in ("name", "status", "progress"):
+            if name in self.model_fields_set and getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be empty")
+        return self
 
 
 class ProjectResponse(ProjectBase):
     """Schema for project response."""
     id: int
+    team: list[ProjectMember] = []
     is_active: bool
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class EmployeeProjectBase(BaseModel):
@@ -158,8 +203,7 @@ class EmployeeProjectResponse(EmployeeProjectBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class WorkExperienceBase(BaseModel):
@@ -173,7 +217,14 @@ class WorkExperienceBase(BaseModel):
 
 class WorkExperienceCreate(WorkExperienceBase):
     """Schema for creating work experience."""
-    pass
+    start_date: dt.date
+    end_date: Optional[dt.date] = None
+
+    @model_validator(mode="after")
+    def _check_dates(self):
+        if self.end_date and self.end_date < self.start_date:
+            raise ValueError("End date cannot be before the start date")
+        return self
 
 
 class WorkExperienceResponse(WorkExperienceBase):
@@ -184,8 +235,7 @@ class WorkExperienceResponse(WorkExperienceBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class CertificationBase(BaseModel):
@@ -200,7 +250,14 @@ class CertificationBase(BaseModel):
 
 class CertificationCreate(CertificationBase):
     """Schema for creating certification."""
-    pass
+    issue_date: Optional[dt.date] = None
+    expiry_date: Optional[dt.date] = None
+
+    @model_validator(mode="after")
+    def _check_dates(self):
+        if self.issue_date and self.expiry_date and self.expiry_date < self.issue_date:
+            raise ValueError("Expiry date cannot be before the issue date")
+        return self
 
 
 class CertificationResponse(CertificationBase):
@@ -211,8 +268,7 @@ class CertificationResponse(CertificationBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ProjectRequirementBase(BaseModel):
@@ -227,7 +283,12 @@ class ProjectRequirementBase(BaseModel):
 
 class ProjectRequirementCreate(ProjectRequirementBase):
     """Schema for creating project requirement."""
-    pass
+
+    @model_validator(mode="after")
+    def _needs_target(self):
+        if (self.required_skill_id is None) == (self.required_tool_id is None):
+            raise ValueError("Give exactly one of required_skill_id or required_tool_id")
+        return self
 
 
 class ProjectRequirementResponse(ProjectRequirementBase):
@@ -237,8 +298,7 @@ class ProjectRequirementResponse(ProjectRequirementBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class EmployeeMatch(BaseModel):
@@ -249,6 +309,7 @@ class EmployeeMatch(BaseModel):
     designation: Optional[str] = None
     department_name: Optional[str] = None
     match_score: float
-    matched_skills: list
-    matched_tools: list
+    meets_mandatory: bool = True
+    matched_skills: list[str]
+    matched_tools: list[str]
     total_experience: float

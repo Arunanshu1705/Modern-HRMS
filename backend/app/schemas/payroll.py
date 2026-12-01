@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional
 from datetime import datetime, date
 from app.models.payroll import PaymentStatus
@@ -45,8 +45,7 @@ class SalaryDetailResponse(SalaryDetailBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class PayrollBase(BaseModel):
@@ -59,12 +58,9 @@ class PayrollBase(BaseModel):
     transport_allowance: float = Field(default=0.0, ge=0)
     medical_allowance: float = Field(default=0.0, ge=0)
     other_allowances: float = Field(default=0.0, ge=0)
-    total_earnings: float = Field(..., ge=0)
     pf_deduction: float = Field(default=0.0, ge=0)
     tax_deduction: float = Field(default=0.0, ge=0)
     other_deductions: float = Field(default=0.0, ge=0)
-    total_deductions: float = Field(..., ge=0)
-    net_salary: float = Field(..., ge=0)
     days_present: int = Field(default=0, ge=0)
     days_absent: int = Field(default=0, ge=0)
     status: PaymentStatus = PaymentStatus.PENDING
@@ -83,6 +79,11 @@ class PayrollUpdate(BaseModel):
 
 class PayrollResponse(PayrollBase):
     """Schema for payroll response."""
+    total_earnings: float
+    total_deductions: float
+    net_salary: float
+    employee_name: Optional[str] = None
+    employee_code: Optional[str] = None
     id: int
     employee_id: int
     processed_date: Optional[datetime] = None
@@ -90,8 +91,31 @@ class PayrollResponse(PayrollBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PayrollRunRequest(BaseModel):
+    """One monthly payroll run."""
+    month: int = Field(..., ge=1, le=12)
+    year: int = Field(..., ge=2020, le=2100)
+
+
+class PayrollRunStatus(PayrollRunRequest):
+    status: PaymentStatus
+
+
+class PayrollRunResult(PayrollRunRequest):
+    created: int
+    already_processed: int
+    missing_salary: list[str]
+
+
+class PayrollRunSummary(PayrollRunRequest):
+    headcount: int
+    gross: float
+    deductions: float
+    net: float
+    status: PaymentStatus
 
 
 class PayslipBase(BaseModel):
@@ -111,5 +135,4 @@ class PayslipResponse(PayslipBase):
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

@@ -10,8 +10,9 @@ Navigation sets st.session_state.current_page; app.py reads it to pick the page.
 
 import urllib.parse
 import streamlit as st
-import streamlit.components.v1 as components
 
+from services.auth_service import logout
+from utils import me
 from utils.ui import ICONS, compact, esc, go_to
 
 NAV = [  # (page name, key slug, icon)
@@ -25,12 +26,6 @@ NAV = [  # (page name, key slug, icon)
     ("AI Assistant", "ai", "sparkles"),
 ]
 
-NOTIFS = [  # title, sub, when, icon, bg, fg, target page slug, unread
-    ("Leave request approved", "Your Casual Leave for Apr 24–25 was approved", "2 hours ago", "calendar", "#e6f8ef", "#059669", "leave", True),
-    ("April payslip is ready", "Your payslip has been generated", "Yesterday", "wallet", "#e8f1ff", "#2563eb", "payroll", True),
-    ("Company townhall on Friday", "New announcement from HR", "2 days ago", "megaphone", "#f1eaff", "#7c3aed", "announcements", False),
-    ("Upcoming holiday: Labor Day", "Office closed on May 1", "3 days ago", "calendar", "#fff4dd", "#d97706", "holidays", False),
-]
 HELP_ITEMS = [  # title, sub, icon, bg, fg, target
     ("Ask the AI Assistant", "Instant answers about HR and policies", "sparkles", "#f1eaff", "#7c3aed", "ai"),
     ("Leave & attendance help", "Apply for leave or check your records", "clock", "#e6f8ef", "#059669", "leave"),
@@ -78,6 +73,7 @@ header, footer, #MainMenu, [data-testid="stHeader"], [data-testid="stToolbar"], 
 .stApp .block-container, .stApp [data-testid="stMainBlockContainer"] { padding-top: 132px !important; }
 /* style-only markdown blocks (injected CSS) must not add a 24px flex gap */
 [data-testid="stElementContainer"]:has(style):not(:has(.u, .pd, .tb, .sb-brand, .ph-wrap)) { display: none !important; }
+[data-testid="stElementContainer"]:has(iframe) { position: absolute !important; width: 1px !important; height: 1px !important; overflow: hidden; }
 [data-testid="stElementContainer"]:has(.tb) { height: 0 !important; margin: 0 !important; min-height: 0 !important; }
 
 /* ---------------- sidebar ---------------- */
@@ -291,8 +287,8 @@ TOGGLE_JS = """<script>
 
 def render_shell(active: str, role_label: str = "Employee") -> None:
     """Draw the sidebar + top bar. `active` is the current page name."""
-    s = st.session_state
-    name = s.get("profile", {}).get("name", "John Carter")
+    profile = me.profile()
+    name, notifs = profile["name"], me.notifications()
     initials = "".join(w[0] for w in name.split()[:2]).upper()
 
     st.markdown(compact(SHELL_CSS) + "\n<style>\n" + _nav_css() + "\n</style>", unsafe_allow_html=True)
@@ -300,7 +296,9 @@ def render_shell(active: str, role_label: str = "Employee") -> None:
     notif_html = "".join(
         f'<div class="tb-n go go-{g} {"unread" if u else ""}"><div class="tb-n-ic" style="background:{bg};color:{fg}">{_svg(ic, 18)}</div>'
         f'<div><b>{esc(t)}</b><span>{esc(sub)}</span><em>{esc(when)}</em></div></div>'
-        for t, sub, when, ic, bg, fg, g, u in NOTIFS)
+        for t, sub, when, ic, bg, fg, g, u in notifs
+    ) or '<div class="tb-n"><div><b>You are all caught up</b><span>No new notifications.</span></div></div>'
+    dot = "<i></i>" if any(n[-1] for n in notifs) else ""
     help_html = "".join(
         f'<div class="tb-l go go-{g}"><div class="tb-n-ic" style="background:{bg};color:{fg}">{_svg(ic, 18)}</div><div><b>{esc(t)}</b><span>{esc(sub)}</span></div></div>'
         for t, sub, ic, bg, fg, g in HELP_ITEMS)
@@ -309,13 +307,13 @@ def render_shell(active: str, role_label: str = "Employee") -> None:
     <div class="tb"><span class="tb-menu ph-sb-tg" title="Open menu">{_svg("menu", 22)}</span>
     <div class="tb-dd" data-dd="help"><span class="tb-ib tb-trig" title="Help">{_svg("help", 22)}</span>
       <div class="tb-panel"><div class="tb-ph"><b>Help &amp; support</b></div>{help_html}</div></div>
-    <div class="tb-dd" data-dd="bell"><span class="tb-ib tb-trig" title="Notifications">{_svg("bell", 22)}<i></i></span>
+    <div class="tb-dd" data-dd="bell"><span class="tb-ib tb-trig" title="Notifications">{_svg("bell", 22)}{dot}</span>
       <div class="tb-panel"><div class="tb-ph"><b>Notifications</b><span class="tb-mark">Mark all as read</span></div>{notif_html}
       <div class="tb-pf go go-announcements">View all announcements</div></div></div>
     <span class="tb-sep"></span>
     <div class="tb-dd" data-dd="user"><div class="tb-trig tb-usr"><span class="tb-ava">{esc(initials)}</span>
       <div class="tb-user"><b>{esc(name)}</b><span>{esc(role_label)}</span></div><span class="tb-chev">{_svg("chevd", 18)}</span></div>
-      <div class="tb-panel tb-panel-u"><div class="tb-ph tb-ph-u"><span class="tb-ava">{esc(initials)}</span><div><b>{esc(name)}</b><span>{esc(role_label)} · {esc(s.get("profile", {}).get("email", "john.carter@peoplehub.com"))}</span></div></div>
+      <div class="tb-panel tb-panel-u"><div class="tb-ph tb-ph-u"><span class="tb-ava">{esc(initials)}</span><div><b>{esc(name)}</b><span>{esc(role_label)} · {esc(profile["email"])}</span></div></div>
       <div class="tb-l go go-cv"><div class="tb-n-ic" style="background:#eef2ff;color:#4338ca">{_svg("user", 18)}</div><div><b>My profile</b><span>CV, skills and experience</span></div></div>
       <div class="tb-l go go-payroll"><div class="tb-n-ic" style="background:#e8f1ff;color:#2563eb">{_svg("wallet", 18)}</div><div><b>Payslips</b><span>Salary and tax documents</span></div></div>
       <div class="tb-l go go-leave"><div class="tb-n-ic" style="background:#f1eaff;color:#7c3aed">{_svg("calendar", 18)}</div><div><b>My leave</b><span>Balance and requests</span></div></div>
@@ -324,7 +322,7 @@ def render_shell(active: str, role_label: str = "Employee") -> None:
     """), unsafe_allow_html=True)
 
     with st.sidebar:
-        st.markdown(compact(f"""
+        st.markdown(compact("""
         <div class="sb-brand"><div class="sb-logo"><svg width="32" height="32" viewBox="0 0 28 28" fill="none">
         <rect x="4.5" y="9" width="4.6" height="14" rx="2.3" fill="#fff" transform="rotate(-10 6.8 16)"/>
         <rect x="11.7" y="4.5" width="4.6" height="19" rx="2.3" fill="#fff"/>
@@ -345,15 +343,10 @@ def render_shell(active: str, role_label: str = "Employee") -> None:
             """), unsafe_allow_html=True)
             st.button("Chat Now  ›", key="side_chatnow", use_container_width=True, on_click=go_to, args=("AI Assistant",))
 
-        st.button("Sign out", key="side_logout", use_container_width=True, on_click=_logout)
+        st.button("Sign out", key="side_logout", use_container_width=True, on_click=logout)
         st.markdown(compact("""
         <div class="sb-foot"><div class="ph">PH</div><div><b>PeopleHub Inc.</b><span>Employee Portal v2.4</span></div></div>
         """), unsafe_allow_html=True)
 
-    # st.markdown strips <script>; a zero-height iframe can attach the toggle to the parent page.
-    components.html(TOGGLE_JS, height=0)
-
-
-def _logout() -> None:
-    for k in list(st.session_state.keys()):
-        del st.session_state[k]
+    # st.markdown strips <script>; a tiny iframe can attach the toggle to the parent page.
+    st.iframe(TOGGLE_JS, height=1)

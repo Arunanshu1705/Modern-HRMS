@@ -9,6 +9,13 @@ class AnnouncementPriority(str, enum.Enum):
     MEDIUM = "medium"
     HIGH = "high"
     URGENT = "urgent"
+class AnnouncementCategory(str, enum.Enum):
+    COMPANY = "company"
+    HR = "hr"
+    EVENTS = "events"
+    IMPORTANT = "important"
+
+
 class Announcement(BaseModel, TimestampMixin):
     """Announcement model for company updates and news."""
     __tablename__ = "announcements"
@@ -16,6 +23,10 @@ class Announcement(BaseModel, TimestampMixin):
     title = Column(String(200), nullable=False)
     content = Column(Text, nullable=False)
     priority = Column(Enum(AnnouncementPriority), default=AnnouncementPriority.MEDIUM, nullable=False)
+    category = Column(
+        Enum(AnnouncementCategory), default=AnnouncementCategory.COMPANY,
+        server_default=AnnouncementCategory.COMPANY.name, nullable=False,
+    )
     published_date = Column(DateTime, nullable=False)
     expiry_date = Column(DateTime)
     author_id = Column(Integer, ForeignKey("employees.id"))

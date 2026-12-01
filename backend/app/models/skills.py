@@ -46,8 +46,11 @@ class Project(BaseModel, TimestampMixin):
     end_date = Column(String(50))
     client = Column(String(200))
     technology_stack = Column(Text)
+    status = Column(String(20), default="Planning", server_default="Planning", nullable=False)
+    progress = Column(Integer, default=0, server_default="0", nullable=False)
     # Relationships
     employee_projects = relationship("EmployeeProject", back_populates="project")
+    requirements = relationship("ProjectRequirement", back_populates="project")
 class EmployeeProject(BaseModel, TimestampMixin):
     """Employee project mapping with role."""
     __tablename__ = "employee_projects"
@@ -101,6 +104,6 @@ class ProjectRequirement(BaseModel, TimestampMixin):
     is_mandatory = Column(Boolean, default=False)
     
     # Relationships
-    project = relationship("Project")
+    project = relationship("Project", back_populates="requirements")
     required_skill = relationship("Skill")
     required_tool = relationship("Tool")

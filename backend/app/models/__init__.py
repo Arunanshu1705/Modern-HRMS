@@ -10,8 +10,9 @@ from app.models.skills import (
     Project, EmployeeProject, WorkExperience,
     Certification, ProjectRequirement
 )
-from app.models.company import Announcement, AnnouncementPriority, Holiday
+from app.models.company import Announcement, AnnouncementCategory, AnnouncementPriority, Holiday
 from app.models.chatbot import ChatSession, ChatMessage
+from app.models.report import SavedReport
 
 __all__ = [
     # Base
@@ -33,7 +34,9 @@ __all__ = [
     "Project", "EmployeeProject", "WorkExperience",
     "Certification", "ProjectRequirement",
     # Company
-    "Announcement", "AnnouncementPriority", "Holiday",
+    "Announcement", "AnnouncementCategory", "AnnouncementPriority", "Holiday",
     # Chatbot
     "ChatSession", "ChatMessage",
+    # Reports
+    "SavedReport",
 ]
